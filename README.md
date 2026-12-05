@@ -328,6 +328,21 @@ Thêm các biến:
 
 ---
 
+## 7b) Trang quà Giáng sinh (`/christmas`)
+
+Trang riêng để tặng quà Giáng sinh cho bạn bè, không cần tài khoản app. Mở tại `/christmas` (hoặc `/giang-sinh`).
+
+- **Chiếc tất:** bạn bè viết tên, lời chúc và món quà mong muốn. Server cấp cho mỗi người một mã bí mật, lưu trong trình duyệt của họ. Sau khi gửi, mở lại chiếc tất để lấy **link riêng** (`/christmas?k=...`) dùng trên máy khác. DB chỉ lưu hash của mã.
+- **Hộp quà:** chưa có quà thì hiện thông báo "Quà sẽ chỉ xuất hiện khi bạn là một đứa trẻ ngoan ngoãn". Khi admin đã đặt quà, hộp quà mở ra ảnh quà và lời nhắn.
+- **Xưởng quà (admin):** mở `/christmas#xuong-qua`, bấm "Xưởng quà" và đăng nhập bằng `ADMIN_PASSWORD`. Nếu đã đăng nhập admin ở app chính thì nút hiện sẵn. Tại đây xem điều ước, đặt hoặc cập nhật ảnh quà (tự thu nhỏ về JPEG tối đa 1400px), gỡ quà, xoá điều ước.
+- **Tương tác trong làng:** chạm 6 lần để đắp người tuyết; chạm chỗ trống để ném tuyết (trúng người tuyết, tuần lộc, cửa sổ, xe trượt đều có phản ứng); kéo sang trái/phải hoặc phím mũi tên để dắt tuần lộc; đếm ngược ngày Giáng sinh.
+- **Mini game:** "Ném bánh gừng" (30 giây) và "Tuần lộc hứng quà" (40 giây, 3 mạng), lưu kỷ lục trên trình duyệt.
+- **Sổ bé ngoan:** 7 ngôi sao cho các việc tốt (thắp cây, đắp người tuyết, treo tất, ném trúng 10 lần, dắt tuần lộc, hứng 10 quà, chào ông già Noel). Tiến độ người tuyết, kỷ lục và sổ bé ngoan chỉ lưu trong `localStorage`, không gửi lên server.
+- **Dữ liệu:** bảng `christmas_wishes` trong Postgres, tự tạo ở lần gọi API đầu tiên. Ảnh quà lưu dạng BYTEA, tối đa 1,2 MB mỗi ảnh. Tối đa 500 điều ước.
+- **Code:** API ở `src/christmas.js` (mount tại `/api/christmas`), trang ở `public/christmas/index.html`, test ở `tests/christmas.test.js` (`node --test tests/christmas.test.js`).
+
+---
+
 ## 8) Ghi chú vận hành
 
 - Ứng dụng ưu tiên sự đơn giản và dễ bảo trì:

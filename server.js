@@ -4,6 +4,7 @@ const path = require("path");
 const crypto = require("crypto");
 const express = require("express");
 const { createThemeConfigHandler } = require("./src/theme-config");
+const { createChristmasRouter } = require("./src/christmas");
 const session = require("express-session");
 const PgSession = require("connect-pg-simple")(session);
 const { PORT, ADMIN_PASSWORD, SESSION_SECRET } = require("./src/config");
@@ -125,6 +126,10 @@ app.get("/tournament", (_req, res) => {
   res.sendFile(path.join(__dirname, "public", "tournament.html"));
 });
 
+app.get(["/christmas", "/giang-sinh"], (_req, res) => {
+  res.sendFile(path.join(__dirname, "public", "christmas", "index.html"));
+});
+
 app.get(["/basic", "/basic.html"], (_req, res) => {
   res.redirect(302, "/");
 });
@@ -204,6 +209,12 @@ app.use("/api", async (req, res, next) => {
     });
   }
 });
+
+// Trang quà Giáng sinh: bạn bè dùng mã riêng, không cần đăng nhập; phần xưởng quà chỉ cho admin.
+app.use(
+  "/api/christmas",
+  createChristmasRouter({ pool, requireAdmin: [requireAuth, requireRole(["admin"])] }),
+);
 
 app.get("/api/login-options", async (_req, res) => {
   try {
