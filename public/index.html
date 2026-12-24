@@ -260,7 +260,8 @@
             <button type="button" data-admin-tab="court"><i data-icon="calendar"></i>Điểm danh</button>
             <button type="button" data-admin-tab="expenses"><i data-icon="wallet"></i>Tính tiền</button>
             <button type="button" data-admin-tab="ledger"><i data-icon="chart"></i>Sổ nợ</button>
-            <button type="button" data-admin-tab="credit"><i data-icon="wallet"></i>Tiền thừa</button>
+            <button type="button" data-admin-tab="credit"><i data-icon="wallet"></i>Tiền thừa / Ghi nợ</button>
+            <button type="button" data-admin-tab="history"><i data-icon="clock"></i>Lịch sử thanh toán</button>
             <button type="button" data-admin-tab="ranking"><i data-icon="trophy"></i>BXH</button>
             <button type="button" data-admin-tab="tournament"><i data-icon="trophy"></i>Giải đấu</button>
             <button type="button" data-admin-tab="notices"><i data-icon="bell"></i>Thông báo</button>
@@ -292,7 +293,8 @@
           <button type="button" data-admin-tab="court">Điểm danh</button>
           <button type="button" data-admin-tab="expenses">Tính tiền</button>
           <button type="button" data-admin-tab="ledger">Sổ nợ</button>
-          <button type="button" data-admin-tab="credit">Tiền thừa</button>
+          <button type="button" data-admin-tab="credit">Tiền thừa / Ghi nợ</button>
+          <button type="button" data-admin-tab="history">Lịch sử thanh toán</button>
           <button type="button" data-admin-tab="ranking">BXH</button>
           <button type="button" data-admin-tab="tournament">Giải đấu</button>
           <button type="button" data-admin-tab="notices">Thông báo</button>
@@ -383,8 +385,8 @@
             <div class="page-heading">
               <div>
                 <span class="eyebrow">DÒNG TIỀN NHÓM</span>
-                <h2>Tiền thừa / nạp trước</h2>
-                <p>Khi thành viên chuyển dư hoặc nạp trước, ghi vào đây. Sổ nợ tự trừ số này; bấm "Đã hoàn thành" trên Sổ nợ sẽ trừ phần đã dùng.</p>
+                <h2>Tiền thừa / Ghi nợ</h2>
+                <p>Ghi tiền thừa khi thành viên chuyển dư hoặc nạp trước. Ghi nợ cho khoản ngoài tiền sân như áo, nước. Sổ nợ tự tính cả hai; bấm "Đã hoàn thành" trên Sổ nợ khi đã thu đủ.</p>
               </div>
             </div>
             <form id="creditForm" class="form-card">
@@ -402,6 +404,7 @@
                   <select id="creditDirectionInput">
                     <option value="add">Ghi tiền thừa</option>
                     <option value="use">Trừ tiền thừa</option>
+                    <option value="debt">Ghi nợ</option>
                   </select>
                 </label>
                 <label class="field">
@@ -414,7 +417,7 @@
             </form>
             <div class="two-cards">
               <section class="list-card">
-                <div class="card-head"><div><h3>Còn lại theo người</h3><p>Số dư nạp trước chưa dùng</p></div></div>
+                <div class="card-head"><div><h3>Còn lại theo người</h3><p>Tiền thừa chưa dùng hoặc nợ ghi thêm</p></div></div>
                 <div id="creditBalanceBody" class="simple-rows"></div>
               </section>
               <section class="list-card">
@@ -422,6 +425,25 @@
                 <div id="creditEntryBody" class="simple-rows"></div>
               </section>
             </div>
+          </div>
+
+          <!-- Lịch sử thanh toán -->
+          <div id="historyTabContent" class="page-narrow" hidden>
+            <div class="page-heading">
+              <div>
+                <span class="eyebrow">DÒNG TIỀN NHÓM</span>
+                <h2>Lịch sử thanh toán</h2>
+                <p>Các khoản đã thanh toán, ghi tiền thừa, trừ tiền thừa và ghi nợ. Mới nhất ở trên.</p>
+              </div>
+            </div>
+            <label class="field">
+              <span>Thành viên</span>
+              <select id="historyMemberSelect"></select>
+            </label>
+            <p id="historyMessage" class="form-note" hidden></p>
+            <section class="list-card form-submit">
+              <div id="historyBody" class="simple-rows"></div>
+            </section>
           </div>
 
           <!-- BXH -->

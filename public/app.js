@@ -754,13 +754,14 @@ function renderUserDebt(myDebt, creditBalance = 0) {
   const badge = card.querySelector("[data-debt-badge]");
   const amount = card.querySelector("[data-debt-amount]");
   const meta = card.querySelector("[data-debt-meta]");
-  const totalDue = Number(myDebt?.totalDue || 0);
   const credit = Math.max(0, Number(creditBalance || 0));
+  const extraDebt = Math.max(0, -Number(creditBalance || 0));
+  const totalDue = Number(myDebt?.totalDue || 0) + extraDebt;
   const totalPaid = Number(myDebt?.totalPaid || 0) + credit;
   const remaining = totalDue - totalPaid;
   state.userBasicBalance = Math.max(0, remaining);
 
-  if ((!myDebt || !myDebt.count) && !credit) {
+  if ((!myDebt || !myDebt.count) && !credit && !extraDebt) {
     badge.className = "badge badge-green";
     badge.textContent = "Không có nợ";
     amount.textContent = "0đ";
@@ -770,7 +771,7 @@ function renderUserDebt(myDebt, creditBalance = 0) {
   }
 
   const updated = myDebt?.lastDate ? `Cập nhật sau buổi chơi ${dateBits(myDebt.lastDate).short}` : "Cập nhật từ sổ tiền sân";
-  meta.textContent = `${updated} · Tổng ${money(totalDue)}, đã trả ${money(totalPaid)}`;
+  meta.textContent = `${updated} · Tổng ${money(totalDue)}, đã trả ${money(totalPaid)}${extraDebt ? ` · gồm ${money(extraDebt)} nợ ghi thêm` : ""}`;
   if (remaining > 0) {
     badge.className = "badge badge-red";
     badge.textContent = "Cần thanh toán";
@@ -1190,6 +1191,7 @@ function activateAdminTab(tabId) {
     expenses: "expensesTabContent",
     ledger: "ledgerTabContent",
     credit: "creditTabContent",
+    history: "historyTabContent",
     ranking: "rankingTabContent",
     tournament: "tournamentTabContent",
     notices: "noticeTabContent",
@@ -1204,6 +1206,7 @@ function activateAdminTab(tabId) {
   });
   document.querySelector(`.admin-tabs [data-admin-tab="${tabId}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
 
+  if (tabId === "history") loadPaymentHistory().catch((error) => setMessage("historyMessage", error.message, true));
   if (tabId === "credit") loadCreditBoard().catch((error) => setMessage("creditMessage", error.message, true));
 
   if (tabId === "expenses" || tabId === "ledger") {
@@ -1296,7 +1299,76 @@ async function loadDashboard() {
   return loadUserDashboard();
 }
 
-// ---------- Tiền thừa ----------
+// ---------- Lịch sử thanh toán ----------
+
+const PAYMENT_KINDS = {
+  paid: { label: "Đã thanh toán", badge: "badge-green" },
+  debt_paid: { label: "Đã trả nợ", badge: "badge-green" },
+  credit: { label: "Ghi tiền thừa", badge: "badge-blue" },
+  use: { label: "Trừ tiền thừa", badge: "badge-yellow" },
+  debt: { label: "Ghi nợ", badge: "badge-red" }
+};
+
+// Phần tiền sân đã trả không có creditId: hoàn tác ở Sổ nợ.
+function deleteCreditButton(item) {
+  if (!item.creditId) return "";
+  const text = `${PAYMENT_KINDS[item.kind].label} ${money(Math.abs(item.amount))} của ${item.memberName}`;
+  return `<button type="button" class="icon-btn danger" data-delete-credit="${escapeHtmlText(item.creditId)}" data-delete-label="${escapeHtmlText(text)}" aria-label="Xóa: ${escapeHtmlText(text)}">${icon("trash", 15)}</button>`;
+}
+
+async function deleteCredit(event, messageId, reload) {
+  const button = event.target.closest("[data-delete-credit]");
+  if (!button) return;
+  const label = button.dataset.deleteLabel;
+  if (!window.confirm(`Xóa "${label}"? Số dư của người này sẽ được tính lại, trạng thái các buổi đã thanh toán giữ nguyên. Không hoàn tác được.`)) return;
+  button.disabled = true;
+  try {
+    const data = await api(`/api/credits/${encodeURIComponent(button.dataset.deleteCredit)}`, { method: "DELETE" });
+    showToast(data.message);
+    await reload();
+  } catch (error) {
+    button.disabled = false;
+    setMessage(messageId, error.message, true);
+  }
+}
+
+// Khách giao lưu không có memberId nên phân biệt theo tên.
+function historyPersonKey(item) {
+  return item.memberId || `guest:${item.memberName.toLowerCase()}`;
+}
+
+function renderPaymentHistory() {
+  const person = $("historyMemberSelect").value;
+  const entries = state.paymentHistory.filter((item) => !person || historyPersonKey(item) === person);
+  $("historyBody").innerHTML = entries.length
+    ? entries
+        .map((item) => {
+          const kind = PAYMENT_KINDS[item.kind];
+          const when = item.at ? new Date(item.at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short" }) : "Không rõ ngày";
+          return `<div><span><b>${escapeHtmlText(item.memberName)}</b> <span class="badge ${kind.badge}">${kind.label}</span><small>${escapeHtmlText(item.content || "Không ghi chú")}</small><small>${escapeHtmlText(when)}</small></span><span class="entry-side"><b>${money(item.amount)}</b>${deleteCreditButton(item)}</span></div>`;
+        })
+        .join("")
+    : `<div class="empty">Chưa có khoản nào.</div>`;
+}
+
+async function loadPaymentHistory() {
+  const data = await api("/api/payment-history");
+  state.paymentHistory = data.entries;
+  const select = $("historyMemberSelect");
+  const current = select.value;
+  const people = new Map(data.entries.map((item) => [historyPersonKey(item), item.memberName]));
+  select.innerHTML =
+    `<option value="">Tất cả</option>` +
+    [...people]
+      .sort((a, b) => a[1].localeCompare(b[1], "vi", { sensitivity: "base" }))
+      .map(([key, name]) => `<option value="${escapeHtmlText(key)}">${escapeHtmlText(name)}</option>`)
+      .join("");
+  select.value = people.has(current) ? current : "";
+  setMessage("historyMessage", "");
+  renderPaymentHistory();
+}
+
+// ---------- Tiền thừa / Ghi nợ ----------
 
 function fillCreditMembers() {
   const select = $("creditMemberSelect");
@@ -1318,15 +1390,15 @@ function renderCreditBoard(payload) {
     ? balances
         .map(
           (item) =>
-            `<div><span style="display:flex;align-items:center;gap:9px">${avatar(item.memberName, "sm")}<b>${escapeHtmlText(item.memberName)}</b></span><b class="positive">${money(item.balance)}</b></div>`
+            `<div><span style="display:flex;align-items:center;gap:9px">${avatar(item.memberName, "sm")}<b>${escapeHtmlText(item.memberName)}</b></span><b class="${item.balance > 0 ? "positive" : "negative"}">${item.balance > 0 ? "" : "Nợ "}${money(Math.abs(item.balance))}</b></div>`
         )
         .join("")
-    : `<div class="empty">Chưa có tiền thừa.</div>`;
+    : `<div class="empty">Chưa có tiền thừa hoặc nợ ghi thêm.</div>`;
   $("creditEntryBody").innerHTML = entries.length
     ? entries
         .map((item) => {
           const sign = item.amount > 0 ? "+" : "";
-          return `<div><span><b>${escapeHtmlText(item.memberName)}</b><small>${escapeHtmlText(item.note || "Không ghi chú")}</small></span><b class="${item.amount > 0 ? "positive" : "negative"}">${sign}${money(item.amount)}</b></div>`;
+          return `<div><span><b>${escapeHtmlText(item.memberName)}</b><small>${PAYMENT_KINDS[item.kind].label} · ${escapeHtmlText(item.note || "Không ghi chú")}</small></span><span class="entry-side"><b class="${item.amount > 0 ? "positive" : "negative"}">${sign}${money(item.amount)}</b>${deleteCreditButton(item)}</span></div>`;
         })
         .join("")
     : `<div class="empty">Chưa có ghi nhận.</div>`;
@@ -1473,6 +1545,9 @@ function bindNotices() {
 }
 
 function bindCredits() {
+  $("historyMemberSelect").addEventListener("change", renderPaymentHistory);
+  $("historyBody").addEventListener("click", (event) => deleteCredit(event, "historyMessage", loadPaymentHistory));
+  $("creditEntryBody").addEventListener("click", (event) => deleteCredit(event, "creditMessage", loadCreditBoard));
   $("creditAmountInput").addEventListener("input", (event) => {
     const digits = String(event.target.value || "").replace(/[^\d]/g, "");
     event.target.value = digits ? formatMoney(Number(digits)) : "";

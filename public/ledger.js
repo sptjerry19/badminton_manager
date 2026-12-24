@@ -1,5 +1,5 @@
 // Sổ tiền sân dùng chung cho admin (nhập tiền + sổ nợ) và thành viên (xem sổ của mình).
-// Công nợ mỗi người = tổng phần chia (sân + cầu + phát sinh) − phần đã trả − tiền nạp trước.
+// Công nợ mỗi người = tổng phần chia (sân + cầu + phát sinh) − phần đã trả − tiền nạp trước (số dư âm = nợ ghi thêm).
 (function () {
   const ledger = {
     role: "",
@@ -7,6 +7,7 @@
     members: [],
     sessions: [],
     credits: new Map(),
+    creditRows: [],
     selected: new Set(),
     guests: [],
     voteSessionId: "",
@@ -463,6 +464,11 @@
         }
       });
     });
+    // Người chỉ có nợ ghi thêm, chưa có buổi nào trong sổ.
+    ledger.creditRows.forEach((item) => {
+      if (item.balance >= 0 || groups.has(`m:${item.memberId}`)) return;
+      groups.set(`m:${item.memberId}`, { memberId: item.memberId, memberName: item.memberName, unpaid: 0, unpaidCount: 0, credit: item.balance });
+    });
     return [...groups.values()]
       .map((group) => ({ ...group, balance: group.unpaid - group.credit }))
       .sort((a, b) => b.balance - a.balance || a.memberName.localeCompare(b.memberName, "vi", { sensitivity: "base" }));
@@ -482,7 +488,7 @@
     q(root, "[data-kpi-debtors]").textContent = String(debtors);
     q(root, "[data-kpi-debtors-meta]").textContent = `trên ${people.length} người trong sổ`;
     q(root, "[data-unpaid]").textContent = money(owed);
-    q(root, "[data-unpaid-meta]").textContent = !ledger.sessions.length
+    q(root, "[data-unpaid-meta]").textContent = !people.length
       ? "Chưa có buổi nào."
       : debtors
         ? `${debtors} người còn nợ`
@@ -514,7 +520,7 @@
     root.querySelectorAll("[data-filter-value]").forEach((button) => {
       button.classList.toggle("active", button.dataset.filterValue === ledger.personFilter);
     });
-    const list = ledger.personFilter === "due" ? people.filter((person) => person.unpaidCount > 0) : people;
+    const list = ledger.personFilter === "due" ? people.filter((person) => person.unpaidCount > 0 || person.balance > 0) : people;
     if (!list.length) {
       body.innerHTML = `<div class="empty-card" style="border:0;border-radius:0">${
         people.length ? "Không còn ai nợ. Tuyệt vời!" : "Chưa có buổi nào trong sổ."
@@ -524,7 +530,9 @@
     body.innerHTML = list
       .map((person) => {
         const detail = person.credit
-          ? `Chưa trả ${money(person.unpaid)} − nạp trước ${money(person.credit)}`
+          ? person.credit < 0
+            ? `Chưa trả ${money(person.unpaid)} + nợ ghi thêm ${money(-person.credit)}`
+            : `Chưa trả ${money(person.unpaid)} − nạp trước ${money(person.credit)}`
           : person.unpaidCount
             ? `${person.unpaidCount} buổi chưa thanh toán`
             : "Đã thanh toán hết";
@@ -537,7 +545,7 @@
               ? '<span class="badge badge-blue">Dư tiền</span>'
               : '<span class="badge badge-green">Đã thu đủ</span>';
         const action =
-          person.unpaidCount && ledger.role === "admin"
+          (person.unpaidCount || person.credit < 0) && ledger.role === "admin"
             ? `<button type="button" class="btn btn-secondary btn-sm" data-settle-id="${esc(person.memberId)}" data-settle-name="${esc(person.memberName)}">${icon("check", 16)}<span>Đã hoàn thành</span></button>`
             : "<span></span>";
         return `
@@ -787,7 +795,8 @@
     ledger.memberName = data.memberName || "";
     ledger.members = Array.isArray(data.members) ? data.members : [];
     ledger.sessions = Array.isArray(data.sessions) ? data.sessions : [];
-    ledger.credits = new Map((data.credits || []).map((item) => [item.memberId, Number(item.balance) || 0]));
+    ledger.creditRows = data.credits || [];
+    ledger.credits = new Map(ledger.creditRows.map((item) => [item.memberId, Number(item.balance) || 0]));
     paintMembers();
     paintLedger();
     return data;

@@ -53,6 +53,8 @@ const {
   setPushEnabled,
   setPushRecipients,
   addMemberCredit,
+  deleteMemberCredit,
+  getPaymentHistory,
   getMemberCreditSummary,
   getMemberCreditBalanceByName,
   getPlaysForDate,
@@ -364,6 +366,33 @@ app.get("/api/credits", requireAuth, async (req, res) => {
   }
 });
 
+app.delete(
+  "/api/credits/:creditId",
+  requireAuth,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      await deleteMemberCredit(req.params.creditId);
+      return res.json({ ok: true, message: "Đã xóa bản ghi." });
+    } catch (error) {
+      return res.status(400).json({ message: error.message });
+    }
+  },
+);
+
+app.get(
+  "/api/payment-history",
+  requireAuth,
+  requireRole(["admin"]),
+  async (_req, res) => {
+    try {
+      return res.json({ entries: await getPaymentHistory() });
+    } catch (error) {
+      return res.status(500).json({ message: error.message });
+    }
+  },
+);
+
 app.post(
   "/api/credits",
   requireAuth,
@@ -374,17 +403,22 @@ app.post(
         .trim()
         .toLowerCase();
       const amount = Math.abs(Math.round(Number(req.body?.amount) || 0));
-      const signed = direction === "use" ? -amount : amount;
+      const signed = ["use", "debt"].includes(direction) ? -amount : amount;
       const summary = await addMemberCredit({
         memberId: req.body?.memberId,
         amount: signed,
         note: req.body?.note,
+        kind: direction === "debt" ? "debt" : "",
       });
       return res.json({
         ok: true,
         ...summary,
         message:
-          direction === "use" ? "Đã trừ tiền thừa." : "Đã ghi tiền thừa.",
+          direction === "debt"
+            ? "Đã ghi nợ."
+            : direction === "use"
+              ? "Đã trừ tiền thừa."
+              : "Đã ghi tiền thừa.",
       });
     } catch (error) {
       return res.status(400).json({ message: error.message });
@@ -1291,6 +1325,7 @@ app.get("/api/basic", requireAuth, async (req, res) => {
       sessions,
       credits: creditSummary.balances.map((item) => ({
         memberId: item.memberId,
+        memberName: item.memberName,
         balance: item.balance,
       })),
     });

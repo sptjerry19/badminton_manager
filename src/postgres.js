@@ -445,6 +445,10 @@ async function initializeDatabase() {
     );
   `);
   await query(`
+    ALTER TABLE member_credits
+    ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT '';
+  `);
+  await query(`
     CREATE INDEX IF NOT EXISTS notices_created_at_idx ON notices(created_at DESC);
   `);
 
@@ -3312,12 +3316,16 @@ async function settleBasicPerson(input) {
   return withTransaction(() => settleBasicPersonTx(input));
 }
 
-// Đánh dấu toàn bộ phần chưa trả của 1 người là đã trả. Nếu người đó có
+// Đánh dấu toàn bộ phần chưa trả và nợ ghi thêm của 1 người là đã trả. Nếu người đó có
 // tiền nạp trước thì trừ phần đã dùng để không bị tính 2 lần.
 async function settleBasicPersonTx({ memberId, memberName }) {
   const id = String(memberId || "").trim();
   const name = String(memberName || "").trim();
   if (!id && !name) throw new Error("Thiếu người cần cập nhật.");
+
+  // Khóa theo thành viên để bấm trùng không trả nợ ghi thêm hai lần.
+  if (id) await query(`SELECT 1 FROM members WHERE member_id = $1 FOR UPDATE`, [id]);
+  const balance = id ? await getMemberCreditBalanceById(id) : 0;
 
   const updated = await query(
     id
@@ -3335,7 +3343,7 @@ async function settleBasicPersonTx({ memberId, memberName }) {
       `,
     [id || safeLower(name)],
   );
-  if (!updated.rows.length) {
+  if (!updated.rows.length && balance >= 0) {
     throw new Error("Người này không còn phần nào chưa trả.");
   }
 
@@ -3344,25 +3352,26 @@ async function settleBasicPersonTx({ memberId, memberName }) {
       (sum, row) => sum + Math.round(toNumber(row.share_amount)),
       0,
     );
-    const credit = await getMemberCreditBalanceById(id);
-    const used = Math.min(Math.max(0, credit), unpaid);
-    if (used > 0) {
+    // Số dư âm = nợ ghi thêm: trả hết. Số dư dương = tiền thừa: trừ phần đã dùng.
+    const change = balance < 0 ? -balance : -Math.min(balance, unpaid);
+    if (change) {
       const member = await query(
         `SELECT name FROM members WHERE member_id = $1`,
         [id],
       );
       await query(
         `
-        INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6)
+        INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at, kind)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)
         `,
         [
           crypto.randomUUID(),
           id,
           member.rows[0]?.name || name,
-          -used,
-          "Trừ vào tiền sân",
+          change,
+          change > 0 ? "Trả nợ ghi thêm" : "Trừ vào tiền sân",
           nowIso(),
+          change > 0 ? "debt_paid" : "",
         ],
       );
     }
@@ -3497,7 +3506,7 @@ function pickEarlierPlay(mainRow, basicRow) {
 
 async function getWeeklyReminderAudience() {
   const today = vietnamToday();
-  const [members, debts, tokenResult, mainResult, basicResult, unpaidResult] =
+  const [members, debts, tokenResult, mainResult, basicResult, unpaidResult, credits] =
     await Promise.all([
       getActiveFixedMembers(),
       getDebts(),
@@ -3531,6 +3540,7 @@ async function getWeeklyReminderAudience() {
       GROUP BY member_id
       `,
       ),
+      getMemberCreditSummary(),
     ]);
 
   const debtById = new Map();
@@ -3544,6 +3554,9 @@ async function getWeeklyReminderAudience() {
       row.member_id,
       Math.round(toNumber(row.unpaid)),
     ]),
+  );
+  const creditById = new Map(
+    credits.balances.map((item) => [item.memberId, item.balance]),
   );
   const tokensById = new Map();
   tokenResult.rows.forEach((row) => {
@@ -3561,14 +3574,20 @@ async function getWeeklyReminderAudience() {
       debtBalance: debtById.has(member.memberId)
         ? debtById.get(member.memberId)
         : debtByName.get(String(member.name || "").toLowerCase()) || 0,
-      basicUnpaid: unpaidById.get(member.memberId) || 0,
+      // Cùng cách tính với Sổ nợ: chưa trả − tiền thừa (âm = nợ ghi thêm).
+      basicUnpaid: Math.max(
+        0,
+        (unpaidById.get(member.memberId) || 0) -
+          (creditById.get(member.memberId) || 0),
+      ),
     })),
   };
 }
 
-async function addMemberCredit({ memberId, amount, note }) {
+// kind "debt" = ghi nợ: dòng âm và được phép làm số dư âm.
+async function addMemberCredit({ memberId, amount, note, kind = "" }) {
   const delta = Math.round(toNumber(amount));
-  if (!delta) throw new Error("Số tiền thừa phải khác 0.");
+  if (!delta) throw new Error("Số tiền phải khác 0.");
   const safeMemberId = String(memberId || "").trim();
   const memberResult = await query(
     `SELECT member_id, name FROM members WHERE member_id = $1`,
@@ -3576,14 +3595,14 @@ async function addMemberCredit({ memberId, amount, note }) {
   );
   const member = memberResult.rows[0];
   if (!member) throw new Error("Không tìm thấy thành viên.");
-  if (delta < 0) {
+  if (delta < 0 && kind !== "debt") {
     const current = await getMemberCreditBalanceById(member.member_id);
     if (current + delta < 0) throw new Error("Không đủ tiền thừa để trừ.");
   }
   await query(
     `
-    INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at)
-    VALUES ($1,$2,$3,$4,$5,$6)
+    INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at, kind)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)
     `,
     [
       crypto.randomUUID(),
@@ -3592,6 +3611,7 @@ async function addMemberCredit({ memberId, amount, note }) {
       delta,
       String(note || "").trim(),
       nowIso(),
+      kind,
     ],
   );
   return getMemberCreditSummary();
@@ -3618,6 +3638,46 @@ async function getMemberCreditBalanceByName(memberName) {
   return Math.round(toNumber(result.rows[0]?.balance));
 }
 
+async function deleteMemberCredit(creditId) {
+  const result = await query(
+    `DELETE FROM member_credits WHERE credit_id = $1 RETURNING credit_id`,
+    [String(creditId || "").trim()],
+  );
+  if (!result.rows[0]) throw new Error("Không tìm thấy bản ghi, có thể đã được xóa.");
+}
+
+const CREDIT_KIND_SQL = `CASE WHEN c.kind <> '' THEN c.kind WHEN c.amount > 0 THEN 'credit' ELSE 'use' END`;
+
+// Gồm phần tiền sân đã trả và mọi lần ghi/trừ tiền thừa, ghi/trả nợ; mới nhất trước.
+// shortcut: trả toàn bộ lịch sử, thêm phân trang khi có vài nghìn dòng.
+async function getPaymentHistory() {
+  const result = await query(`
+    SELECT '' AS credit_id, s.member_id, COALESCE(m.name, s.member_name) AS member_name, 'paid' AS kind,
+           s.share_amount AS amount,
+           'Tiền sân ' || b.court || ' ngày ' || concat_ws('/', substr(b.play_date, 9, 2), substr(b.play_date, 6, 2), substr(b.play_date, 1, 4)) AS content,
+           s.paid_at AS at
+    FROM basic_shares s
+    JOIN basic_sessions b ON b.basic_session_id = s.basic_session_id
+    LEFT JOIN members m ON m.member_id = s.member_id
+    WHERE s.paid = TRUE
+    UNION ALL
+    SELECT c.credit_id, c.member_id, COALESCE(m.name, c.member_name), ${CREDIT_KIND_SQL},
+           ABS(c.amount), c.note, c.created_at
+    FROM member_credits c
+    LEFT JOIN members m ON m.member_id = c.member_id
+    ORDER BY at DESC NULLS LAST
+  `);
+  return result.rows.map((row) => ({
+    creditId: row.credit_id,
+    memberId: row.member_id || "",
+    memberName: row.member_name || "",
+    kind: row.kind,
+    amount: Math.round(toNumber(row.amount)),
+    content: row.content || "",
+    at: row.at ? new Date(row.at).toISOString() : "",
+  }));
+}
+
 async function getMemberCreditSummary() {
   const [balances, entries] = await Promise.all([
     query(`
@@ -3627,7 +3687,9 @@ async function getMemberCreditSummary() {
       HAVING SUM(amount) <> 0
       ORDER BY MAX(member_name) ASC
     `),
-    query(`SELECT * FROM member_credits ORDER BY created_at DESC LIMIT 40`),
+    query(
+      `SELECT c.*, ${CREDIT_KIND_SQL} AS entry_kind FROM member_credits c ORDER BY created_at DESC LIMIT 40`,
+    ),
   ]);
   return {
     balances: balances.rows.map((row) => ({
@@ -3640,6 +3702,7 @@ async function getMemberCreditSummary() {
       memberId: row.member_id,
       memberName: row.member_name,
       amount: Math.round(toNumber(row.amount)),
+      kind: row.entry_kind,
       note: row.note || "",
       createdAt: row.created_at ? new Date(row.created_at).toISOString() : "",
     })),
@@ -3759,6 +3822,8 @@ module.exports = {
   getWeeklyReminderAudience,
   getPlaysForDate,
   addMemberCredit,
+  deleteMemberCredit,
+  getPaymentHistory,
   getMemberCreditSummary,
   getMemberCreditBalanceByName,
   listNotices,
