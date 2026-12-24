@@ -367,6 +367,11 @@ async function initializeDatabase() {
     );
 
     CREATE INDEX IF NOT EXISTS push_tokens_member_idx ON push_tokens(member_id);
+
+    -- Có dòng = không nhận push; member_id '*' = tắt chung. Bảng riêng để Migrate từ Sheets không ghi đè.
+    CREATE TABLE IF NOT EXISTS push_mutes (
+      member_id TEXT PRIMARY KEY
+    );
   `);
 
   await query(`
@@ -1334,6 +1339,9 @@ async function deleteMember(memberId) {
       [safeMemberId],
     );
     await client.query(`DELETE FROM push_tokens WHERE member_id = $1`, [
+      safeMemberId,
+    ]);
+    await client.query(`DELETE FROM push_mutes WHERE member_id = $1`, [
       safeMemberId,
     ]);
     await client.query(`DELETE FROM member_credits WHERE member_id = $1`, [
@@ -3422,6 +3430,34 @@ async function deletePushTokens(tokens) {
   await query(`DELETE FROM push_tokens WHERE token = ANY($1::text[])`, [list]);
 }
 
+async function getPushMutes() {
+  const result = await query(`SELECT member_id FROM push_mutes`);
+  return new Set(result.rows.map((row) => row.member_id));
+}
+
+async function setPushEnabled(enabled) {
+  await query(
+    enabled
+      ? `DELETE FROM push_mutes WHERE member_id = '*'`
+      : `INSERT INTO push_mutes(member_id) VALUES ('*') ON CONFLICT DO NOTHING`,
+  );
+}
+
+async function setPushRecipients({ selected, muted }) {
+  await query(
+    `DELETE FROM push_mutes WHERE member_id = ANY($1::text[]) AND member_id <> '*'`,
+    [selected],
+  );
+  await query(
+    `
+    INSERT INTO push_mutes(member_id)
+    SELECT member_id FROM members WHERE member_id = ANY($1::text[])
+    ON CONFLICT DO NOTHING
+    `,
+    [muted],
+  );
+}
+
 async function getPushTokensForMemberKey(memberKey) {
   const key = String(memberKey || "").trim();
   if (!key) return [];
@@ -3716,6 +3752,9 @@ module.exports = {
   deleteBasicSession,
   upsertPushToken,
   deletePushTokens,
+  getPushMutes,
+  setPushEnabled,
+  setPushRecipients,
   getPushTokensForMemberKey,
   getWeeklyReminderAudience,
   getPlaysForDate,

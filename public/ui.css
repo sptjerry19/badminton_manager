@@ -333,6 +333,12 @@ button.badge {
   accent-color: var(--accent-600);
 }
 
+.push-recipients {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+}
+
 .form-note {
   margin: 10px 0 0;
   color: var(--accent-ink);

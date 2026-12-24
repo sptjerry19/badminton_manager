@@ -1075,6 +1075,83 @@ async function loadNotices(containerId, options = {}) {
   renderNoticeList(containerId, state.notices);
 }
 
+// ---------- Thông báo đẩy (admin) ----------
+
+function renderPushEnabled(enabled) {
+  const button = $("pushEnabledBtn");
+  button.disabled = false;
+  button.setAttribute("aria-checked", String(enabled));
+  button.textContent = enabled ? "Đang bật" : "Đang tắt";
+  button.classList.toggle("btn-primary", enabled);
+  button.classList.toggle("btn-ghost", !enabled);
+}
+
+function pushRecipientInputs() {
+  return [...document.querySelectorAll("#pushRecipientsList input")];
+}
+
+function paintPushRecipientsCount() {
+  const inputs = pushRecipientInputs();
+  $("pushRecipientsCount").textContent = `(${inputs.filter((input) => input.checked).length}/${inputs.length})`;
+}
+
+async function loadPushSettings() {
+  const data = await api("/api/push/settings");
+  renderPushEnabled(data.enabled);
+  const muted = new Set(data.mutedMemberIds);
+  $("pushRecipientsList").innerHTML = state.members
+    .filter((member) => member.active)
+    .map(
+      (member) =>
+        `<label class="check-row"><input type="checkbox" value="${escapeHtmlText(member.memberId)}"${muted.has(member.memberId) ? "" : " checked"} /><span>${escapeHtmlText(member.name)}</span></label>`
+    )
+    .join("");
+  $("pushRecipientsSaveBtn").disabled = false;
+  paintPushRecipientsCount();
+}
+
+function bindPushSettings() {
+  $("pushEnabledBtn").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const data = await api("/api/push/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: button.getAttribute("aria-checked") !== "true" })
+      });
+      renderPushEnabled(data.enabled);
+      setMessage("pushSettingsMessage", data.message);
+    } catch (error) {
+      setMessage("pushSettingsMessage", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $("pushRecipientsList").addEventListener("change", paintPushRecipientsCount);
+  document.querySelectorAll("[data-push-select]").forEach((button) =>
+    button.addEventListener("click", () => {
+      pushRecipientInputs().forEach((input) => {
+        input.checked = button.dataset.pushSelect === "all";
+      });
+      paintPushRecipientsCount();
+    })
+  );
+  $("pushRecipientsForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const idsWhere = (checked) =>
+      pushRecipientInputs().filter((input) => input.checked === checked).map((input) => input.value);
+    try {
+      const data = await api("/api/push/recipients", {
+        method: "PUT",
+        body: JSON.stringify({ selected: idsWhere(true), muted: idsWhere(false) })
+      });
+      setMessage("pushSettingsMessage", data.message);
+    } catch (error) {
+      setMessage("pushSettingsMessage", error.message, true);
+    }
+  });
+}
+
 // ---------- Tabs ----------
 
 function activateUserTab(tabId) {
@@ -1137,6 +1214,7 @@ function activateAdminTab(tabId) {
 
   if (tabId === "notices") {
     loadNotices("adminNoticeList").catch((error) => setMessage("noticeMessage", error.message, true));
+    loadPushSettings().catch((error) => setMessage("pushSettingsMessage", error.message, true));
   }
 
   if (tabId === "tournament") {
@@ -1448,7 +1526,7 @@ function bindTools() {
     try {
       const data = await api("/api/push/test", { method: "POST" });
       const session = data.session?.date ? ` Lịch gần nhất: ${data.session.date}.` : "";
-      const summary = data.configured
+      const summary = data.configured && !data.disabled
         ? `Đã gửi ${data.sent || 0} thông báo, ${data.withToken || 0} người có token.${session}`
         : data.message || "Firebase chưa cấu hình service account.";
       setMessage("dataOpsMessage", summary, !data.configured);
@@ -1874,6 +1952,7 @@ function bindEvents() {
   bindAuth();
   bindTabs();
   bindNotices();
+  bindPushSettings();
   bindCredits();
   bindTools();
   bindMembers();

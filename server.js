@@ -49,6 +49,9 @@ const {
   settleBasicPerson,
   deleteBasicSession,
   upsertPushToken,
+  getPushMutes,
+  setPushEnabled,
+  setPushRecipients,
   addMemberCredit,
   getMemberCreditSummary,
   getMemberCreditBalanceByName,
@@ -509,13 +512,14 @@ function formatMoneyText(value) {
 }
 
 function describePush(prefix, result) {
+  if (result?.disabled) return `${prefix} ${result.message}`;
   if (!result?.configured) {
     return `${prefix} Thông báo chưa gửi được vì Firebase chưa cấu hình. Bấm Gửi thông báo để thử lại.`;
   }
   if (!result.sent && result.failed) {
     return `${prefix} Gửi thông báo lỗi ${result.failed} thiết bị. Bấm Gửi thông báo để gửi lại.`;
   }
-  if (!result.sent) return `${prefix} Chưa có thiết bị nào bật thông báo.`;
+  if (!result.sent) return `${prefix} Không có người nhận nào đang bật thông báo trên máy.`;
   const failed = result.failed ? `, lỗi ${result.failed}` : "";
   return `${prefix} Đã gửi thông báo tới ${result.sent} thiết bị${failed}.`;
 }
@@ -551,9 +555,20 @@ function tournamentCreateNotice(tournament) {
   return `Giải mới: ${tournament.name}${location}${body}. Vào tab Giải đấu để xem.`;
 }
 
-async function notifyActiveMembers(message) {
-  const members = (await getMembers()).filter((member) => member.active);
+async function notifyActiveMembers(message, onlyMemberIds = null) {
+  const members = (await getMembers()).filter(
+    (member) =>
+      member.active &&
+      (!onlyMemberIds || onlyMemberIds.includes(member.memberId)),
+  );
   return notificationService.broadcast(members, () => message);
+}
+
+function notifyBasicSession(session) {
+  return notifyActiveMembers(
+    basicCourtNotice(session),
+    session.shares.map((share) => share.memberId),
+  );
 }
 
 app.get("/api/notices", requireAuth, async (_req, res) => {
@@ -1037,6 +1052,67 @@ app.post("/api/push/subscribe", requireAuth, async (req, res) => {
   }
 });
 
+async function readPushSettings() {
+  const mutes = await getPushMutes();
+  return {
+    enabled: !mutes.has("*"),
+    mutedMemberIds: [...mutes].filter((id) => id !== "*"),
+  };
+}
+
+app.get(
+  "/api/push/settings",
+  requireAuth,
+  requireRole(["admin"]),
+  async (_req, res) => {
+    try {
+      return res.json(await readPushSettings());
+    } catch (error) {
+      return res.status(500).json({ message: error.message });
+    }
+  },
+);
+
+app.patch(
+  "/api/push/settings",
+  requireAuth,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean")
+        return res.status(400).json({ message: "Thiếu trạng thái bật/tắt." });
+      await setPushEnabled(enabled);
+      return res.json({
+        ...(await readPushSettings()),
+        message: enabled ? "Đã bật thông báo đẩy." : "Đã tắt thông báo đẩy.",
+      });
+    } catch (error) {
+      return res.status(500).json({ message: error.message });
+    }
+  },
+);
+
+app.put(
+  "/api/push/recipients",
+  requireAuth,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      const { selected, muted } = req.body || {};
+      if (!Array.isArray(selected) || !Array.isArray(muted))
+        return res.status(400).json({ message: "Thiếu danh sách người nhận." });
+      await setPushRecipients({ selected, muted });
+      return res.json({
+        ...(await readPushSettings()),
+        message: "Đã lưu người nhận thông báo.",
+      });
+    } catch (error) {
+      return res.status(500).json({ message: error.message });
+    }
+  },
+);
+
 app.post(
   "/api/push/test",
   requireAuth,
@@ -1047,7 +1123,7 @@ app.post(
       return res.json({
         ok: true,
         ...result,
-        message: result.configured ? "Đã gửi nhắc lịch." : result.message,
+        message: result.message || "Đã gửi nhắc lịch.",
       });
     } catch (error) {
       return res.status(500).json({ message: error.message });
@@ -1269,7 +1345,7 @@ app.post(
       });
       let push = { configured: false, sent: 0, failed: 0 };
       try {
-        push = await notifyActiveMembers(basicCourtNotice(sessionItem));
+        push = await notifyBasicSession(sessionItem);
       } catch (error) {
         console.error("Không gửi được thông báo sân:", error.message);
         push = { configured: true, sent: 0, failed: 1 };
@@ -1298,7 +1374,7 @@ app.post(
         return res
           .status(400)
           .json({ message: "Chưa có sân để gửi thông báo." });
-      const push = await notifyActiveMembers(basicCourtNotice(session));
+      const push = await notifyBasicSession(session);
       return res.json({
         ok: true,
         push,

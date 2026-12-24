@@ -465,6 +465,25 @@
                 <p>Nội dung được lưu lại và push tới thành viên đang bật thông báo.</p>
               </div>
             </div>
+            <section class="form-card">
+              <div class="card-title">
+                <h3 id="pushSettingsTitle">Thông báo đẩy</h3>
+                <button id="pushEnabledBtn" type="button" class="btn btn-sm btn-ghost" role="switch" aria-checked="false" aria-labelledby="pushSettingsTitle" disabled>Đang tải...</button>
+              </div>
+              <p class="hint-line">Khi tắt, nội dung vẫn lưu trong app nhưng không gửi tới điện thoại, kể cả nhắc lịch tự động.</p>
+              <form id="pushRecipientsForm">
+                <div class="card-title">
+                  <h3>Người nhận <small id="pushRecipientsCount"></small></h3>
+                  <div class="button-row">
+                    <button type="button" class="btn btn-sm btn-ghost" data-push-select="all">Chọn tất cả</button>
+                    <button type="button" class="btn btn-sm btn-ghost" data-push-select="none">Bỏ chọn</button>
+                  </div>
+                </div>
+                <div id="pushRecipientsList" class="push-recipients"></div>
+                <button id="pushRecipientsSaveBtn" type="submit" class="btn btn-secondary form-submit" disabled><i data-icon="check"></i><span>Lưu người nhận</span></button>
+              </form>
+              <p id="pushSettingsMessage" class="form-note" hidden></p>
+            </section>
             <form id="noticeForm" class="form-card">
               <label class="field">
                 <span>Nội dung</span>

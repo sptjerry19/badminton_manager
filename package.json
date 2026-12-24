@@ -8,7 +8,8 @@
     "dev": "nodemon server.js",
     "test:ui": "playwright test",
     "theme:check": "node scripts/check-theme-schedule.js",
-    "test:theme": "node --test tests/theme-calendar.test.js"
+    "test:theme": "node --test tests/theme-calendar.test.js",
+    "test:push": "node --test tests/push-settings.test.js"
   },
   "engines": {
     "node": ">=22"

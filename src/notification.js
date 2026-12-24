@@ -4,6 +4,7 @@ const { cert, getApps, initializeApp } = require("firebase-admin/app");
 const { getMessaging } = require("firebase-admin/messaging");
 const {
   deletePushTokens,
+  getPushMutes,
   getPushTokensForMemberKey,
   getWeeklyReminderAudience
 } = require("./postgres");
@@ -12,6 +13,14 @@ const DEAD_TOKEN_CODES = new Set([
   "messaging/invalid-registration-token",
   "messaging/registration-token-not-registered"
 ]);
+
+const PUSH_DISABLED = {
+  configured: true,
+  disabled: true,
+  sent: 0,
+  failed: 0,
+  message: "Thông báo đẩy đang tắt."
+};
 
 let messagingClient = null;
 let initAttempted = false;
@@ -165,7 +174,9 @@ class NotificationService {
   }
 
   async broadcast(members, messageBuilder) {
-    const list = Array.isArray(members) ? members : [];
+    const mutes = await getPushMutes();
+    if (mutes.has("*")) return { ...PUSH_DISABLED };
+    const list = (Array.isArray(members) ? members : []).filter((member) => !mutes.has(member.memberId));
     const configured = Boolean(getFirebaseMessaging());
     if (!configured) return { configured: false, sent: 0, failed: 0 };
     const results = await Promise.all(
@@ -186,7 +197,10 @@ class NotificationService {
   }
 
   async sendWeeklyReminders() {
+    const mutes = await getPushMutes();
+    if (mutes.has("*")) return { ...PUSH_DISABLED };
     const audience = await getWeeklyReminderAudience();
+    audience.members = audience.members.filter((member) => !mutes.has(member.memberId));
     if (!getFirebaseMessaging()) {
       return {
         configured: false,
