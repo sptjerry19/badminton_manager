@@ -10,7 +10,8 @@
     "theme:check": "node scripts/check-theme-schedule.js",
     "test:theme": "node --test tests/theme-calendar.test.js",
     "test:push": "node --test tests/push-settings.test.js",
-    "test:debt": "node --test tests/member-debt.test.js"
+    "test:debt": "node --test tests/member-debt.test.js",
+    "test:sessions": "node --test tests/session-images.test.js"
   },
   "engines": {
     "node": ">=22"

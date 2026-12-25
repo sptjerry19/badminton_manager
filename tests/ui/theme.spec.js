@@ -318,6 +318,29 @@ for (const mode of ["light", "dark"]) {
 }
 }
 
+for (const role of ["user", "admin"]) {
+  test(role + ": opening the app loads the dashboard data once", async ({ page }) => {
+    let calls = 0;
+    page.on("request", request => { if (new URL(request.url()).pathname === "/api/bootstrap") calls += 1; });
+    await app(page, { role });
+    await expect(page.locator("#appSection")).toBeVisible();
+    await expect(page.locator("#loadingModal")).toBeHidden();
+    expect(calls).toBe(1);
+  });
+}
+
+test("Slow login options do not cover the dashboard of a signed-in member", async ({ page }) => {
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => String(url).includes("login-options")
+      ? new Promise(resolve => setTimeout(() => resolve(original(url, options)), 6000))
+      : original(url, options);
+  });
+  await app(page, { role: "user" });
+  await expect(page.locator("#appSection")).toBeVisible({ timeout: 3000 });
+  await expect(page.locator("#loadingModal")).toBeHidden({ timeout: 2000 });
+});
+
 test("Paid status remains green in Halloween", async ({ page }) => {
   await app(page, { season: "halloween", mode: "dark", debt: false });
   await expect(page.locator("[data-debt-badge]")).toHaveClass(/badge-green/);

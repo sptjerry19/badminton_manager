@@ -17,6 +17,7 @@ const {
   getRecentSessions,
   listVoteSessions,
   getSessionById,
+  getBookingImage,
   getSessionParticipants,
   getPollBySession,
   getActivePollForMember,
@@ -681,6 +682,18 @@ app.get("/api/sessions/votes", requireAuth, async (req, res) => {
       memberName,
     });
     return res.json({ sessions: voteSessions });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+});
+
+app.get("/api/sessions/:sessionId/booking-image", requireAuth, async (req, res) => {
+  try {
+    const image = await getBookingImage(req.params.sessionId);
+    if (!image) return res.status(404).json({ message: "Không tìm thấy ảnh đặt sân." });
+    // Đường dẫn có v= đổi theo ảnh nên trình duyệt giữ được lâu.
+    res.set("Cache-Control", "private, max-age=31536000, immutable");
+    return res.type(image.type).send(image.data);
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }

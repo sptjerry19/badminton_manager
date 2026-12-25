@@ -134,7 +134,61 @@ async function withTransaction(fn) {
   }
 }
 
+async function isSchemaCurrent(version) {
+  try {
+    const result = await query(`SELECT version FROM schema_version`);
+    return result.rows[0]?.version === version;
+  } catch (error) {
+    if (error.code === "42P01") return false; // chưa có bảng
+    throw error;
+  }
+}
+
+// Chỉ tạo/cập nhật bảng khi code của applySchema (hoặc dữ liệu mặc định) thay đổi.
+// Cần chạy lại bằng tay: xóa dòng trong bảng schema_version rồi khởi động lại app.
 async function initializeDatabase() {
+  const version = crypto
+    .createHash("sha256")
+    .update(applySchema.toString())
+    .update(JSON.stringify([DEFAULT_SETTINGS, DEFAULT_FIXED_MEMBERS]))
+    .digest("hex");
+  if (!(await isSchemaCurrent(version))) {
+    // Nhiều instance khởi động cùng lúc: một bên tạo bảng, bên kia chờ khóa rồi kiểm tra lại.
+    const lock = await pool.connect();
+    try {
+      await lock.query("BEGIN");
+      // Bên giữ khóa có thể bị Vercel tạm dừng: chờ tối đa 5 giây rồi tự làm, các lệnh đều chạy lại được.
+      await lock.query("SET LOCAL lock_timeout = '5s'");
+      await lock
+        .query("SELECT pg_advisory_xact_lock(hashtext('schema_version'))")
+        .catch((error) => {
+          if (error.code !== "55P03") throw error;
+        });
+      if (!(await isSchemaCurrent(version))) {
+        await applySchema();
+        await query(
+          `
+          INSERT INTO schema_version(id, version) VALUES (1, $1)
+          ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version
+          `,
+          [version],
+        );
+      }
+    } finally {
+      await lock.query("ROLLBACK").catch(() => {});
+      lock.release();
+    }
+  }
+  await query(`DELETE FROM login_sessions WHERE expire < NOW()`);
+}
+
+async function applySchema() {
+  await query(`
+    CREATE TABLE IF NOT EXISTS schema_version (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version TEXT NOT NULL
+    );
+  `);
   await query(`
     CREATE TABLE IF NOT EXISTS login_sessions (
       sid VARCHAR NOT NULL PRIMARY KEY,
@@ -425,7 +479,6 @@ async function initializeDatabase() {
     FOREIGN KEY (drink_id) REFERENCES birthday_event_drinks(drink_id) ON DELETE CASCADE;
   `).catch(() => {});
 
-  await query(`DELETE FROM login_sessions WHERE expire < NOW()`);
   await query(`
     CREATE TABLE IF NOT EXISTS member_credits (
       credit_id TEXT PRIMARY KEY,
@@ -666,6 +719,32 @@ function normalizeVoteStatus(value) {
   return "open";
 }
 
+// Ảnh đặt sân nặng tới ~1MB nên chỉ trả đường dẫn; ảnh tải riêng qua getBookingImage().
+// v= đổi khi ảnh đổi; chỉ tính từ độ dài và đoạn đầu để không phải đọc cả ảnh.
+const SESSION_COLUMNS = `
+  s.session_id, s.date, s.time, s.location, s.note, s.fixed_court_cost, s.extra_courts,
+  s.shuttlecock_cost, s.total_cost, s.created_by, s.created_at, s.vote_status, s.vote_locked,
+  CASE WHEN left(s.booking_image_url, 5) = 'data:'
+    THEN '/api/sessions/' || s.session_id || '/booking-image?v=' || octet_length(s.booking_image_url)
+      || '-' || left(md5(left(s.booking_image_url, 4000)), 8)
+    ELSE s.booking_image_url
+  END AS booking_image_url`;
+
+async function getBookingImage(sessionId) {
+  const result = await query(
+    `SELECT booking_image_url FROM sessions WHERE session_id = $1`,
+    [String(sessionId || "").trim()],
+  );
+  const match = /^data:(image\/(?:png|jpe?g|webp|gif));base64,/i.exec(
+    result.rows[0]?.booking_image_url || "",
+  );
+  if (!match) return null;
+  return {
+    type: match[1].toLowerCase(),
+    data: Buffer.from(match.input.slice(match[0].length), "base64"),
+  };
+}
+
 function mapSessionRow(row, extras = {}) {
   return {
     sessionId: row.session_id,
@@ -689,7 +768,7 @@ function mapSessionRow(row, extras = {}) {
 async function getRecentSessions(limit = 20) {
   const sessionsResult = await query(
     `
-    SELECT * FROM sessions
+    SELECT ${SESSION_COLUMNS} FROM sessions s
     ORDER BY date DESC, time DESC
     LIMIT $1
     `,
@@ -736,7 +815,7 @@ async function getRecentSessions(limit = 20) {
 }
 
 async function getSessionById(sessionId) {
-  const result = await query(`SELECT * FROM sessions WHERE session_id = $1`, [
+  const result = await query(`SELECT ${SESSION_COLUMNS} FROM sessions s WHERE session_id = $1`, [
     sessionId,
   ]);
   const row = result.rows[0];
@@ -754,12 +833,12 @@ async function listVoteSessions({
   const sessionsResult = await query(
     includeCancelled
       ? `
-        SELECT * FROM sessions
+        SELECT ${SESSION_COLUMNS} FROM sessions s
         ORDER BY date DESC, time DESC, created_at DESC
         LIMIT $1
       `
       : `
-        SELECT * FROM sessions
+        SELECT ${SESSION_COLUMNS} FROM sessions s
         WHERE COALESCE(vote_status, 'open') <> 'cancelled'
         ORDER BY date DESC, time DESC, created_at DESC
         LIMIT $1
@@ -1024,7 +1103,7 @@ async function getUpcomingSessionForMember(memberName) {
   const memberNameCi = safeLower(memberName);
   const result = await query(
     `
-    SELECT s.*, sp.status AS my_status
+    SELECT ${SESSION_COLUMNS}, sp.status AS my_status
     FROM sessions s
     INNER JOIN session_participants sp
       ON sp.session_id = s.session_id
@@ -2421,7 +2500,7 @@ async function getMonthlyReport(month) {
     expensesResult,
   ] = await Promise.all([
     getActiveFixedMembers(),
-    query(`SELECT * FROM sessions WHERE date LIKE $1`, [`${safeMonth}%`]),
+    query(`SELECT ${SESSION_COLUMNS} FROM sessions s WHERE date LIKE $1`, [`${safeMonth}%`]),
     query(`SELECT * FROM participants WHERE date LIKE $1`, [`${safeMonth}%`]),
     query(`SELECT * FROM payments WHERE date LIKE $1`, [`${safeMonth}%`]),
     getDebts(),
@@ -3770,6 +3849,7 @@ module.exports = {
   getRecentSessions,
   listVoteSessions,
   getSessionById,
+  getBookingImage,
   getSessionParticipants,
   getPollBySession,
   getActivePollForMember,

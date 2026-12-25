@@ -442,7 +442,7 @@ function renderAdminVoteList(sessions) {
         .join("");
       const thumb =
         session.bookingImageUrl && status === "booked"
-          ? `<button type="button" class="session-thumb" data-action="preview-booking" data-session="${sid}" aria-label="Xem ảnh đặt sân"><img src="${escapeHtmlText(session.bookingImageUrl)}" alt="" /></button>`
+          ? `<button type="button" class="session-thumb" data-action="preview-booking" data-session="${sid}" aria-label="Xem ảnh đặt sân"><img src="${escapeHtmlText(session.bookingImageUrl)}" alt="" loading="lazy" /></button>`
           : "";
       const charged = session.basicSessionId ? `<span class="badge badge-blue">Đã tính tiền</span>` : "";
       const lockBtn =
@@ -510,7 +510,7 @@ function renderUserVoteList(sessions) {
       const more = counts.yes.length - shown.length;
       const photo = session.bookingImageUrl
         ? `<button type="button" class="session-photo" data-action="preview-booking" data-session="${sid}">
-            <img src="${escapeHtmlText(session.bookingImageUrl)}" alt="Ảnh đặt sân" />
+            <img src="${escapeHtmlText(session.bookingImageUrl)}" alt="Ảnh đặt sân" loading="lazy" />
             <span>${icon("camera", 16)} Xem ảnh đặt sân</span>
           </button>`
         : "";
@@ -1230,14 +1230,14 @@ function activateAdminTab(tabId) {
 
 // ---------- Tải dữ liệu ----------
 
-async function loadLoginOptions() {
-  const data = await api("/api/tournament/login-options").catch(() => api("/api/login-options"));
+async function loadLoginOptions(options = {}) {
+  const data = await api("/api/tournament/login-options", options).catch(() => api("/api/login-options", options));
   state.loginOptions = data.members || [];
   renderLoginOptions();
 }
 
-async function loadAdminDashboard() {
-  const data = await api("/api/bootstrap");
+async function loadAdminDashboard(boot) {
+  const data = boot || (await api("/api/bootstrap"));
   state.auth = data.auth;
   state.members = data.members || [];
   renderRoleHeader(data.auth);
@@ -1259,8 +1259,10 @@ async function loadAdminDashboard() {
   if (dateInput && !dateInput.value) dateInput.value = new Date().toISOString().slice(0, 10);
 }
 
-async function loadUserDashboard() {
-  const data = await api("/api/bootstrap");
+async function loadUserDashboard(boot) {
+  // Tải lại sau khi vote: đã biết là ai nên lấy sổ nợ song song.
+  const ledgerReady = boot ? null : loadUserBasicLedger();
+  const data = boot || (await api("/api/bootstrap"));
   state.auth = data.auth;
   state.voteSessions = data.voteSessions || [];
   renderRoleHeader(data.auth);
@@ -1270,7 +1272,7 @@ async function loadUserDashboard() {
   if (state.sessionDetailId && $("sessionDetailModal") && !$("sessionDetailModal").hidden) {
     openUserSessionDetail(state.sessionDetailId);
   }
-  await loadUserBasicLedger(data.auth?.memberName || "");
+  await (ledgerReady || loadUserBasicLedger(data.auth?.memberName || ""));
   if (state.activeUserTab !== "notices") loadNotices("userNoticeList", { loading: false }).catch(() => {});
   if (data.activeVote) {
     const pollSession = state.voteSessions.find((item) => item.sessionId === data.activeVote.sessionId);
@@ -1282,7 +1284,7 @@ async function loadUserBasicLedger(memberName = "") {
   window.BasicLedger.mountLedger($("userLedgerMount"));
   try {
     const data = await window.BasicLedger.load();
-    const name = memberName || state.auth?.memberName || data.memberName || "";
+    const name = memberName || data.memberName || state.auth?.memberName || "";
     const mine = (data.members || []).find((item) => item.name.toLowerCase() === name.toLowerCase());
     const credit = (data.credits || []).find((item) => item.memberId === mine?.memberId);
     renderUserDebt(summarizeBasicDebt(data, name), Number(credit?.balance || 0));
@@ -1293,10 +1295,9 @@ async function loadUserBasicLedger(memberName = "") {
 }
 
 async function loadDashboard() {
-  await window.AppTheme.ready;
-  const data = await api("/api/bootstrap");
-  if (data.auth.role === "admin") return loadAdminDashboard();
-  return loadUserDashboard();
+  const [data] = await Promise.all([api("/api/bootstrap"), window.AppTheme.ready]);
+  if (data.auth.role === "admin") return loadAdminDashboard(data);
+  return loadUserDashboard(data);
 }
 
 // ---------- Lịch sử thanh toán ----------
@@ -1694,7 +1695,7 @@ function bindTools() {
 }
 
 function bindMembers() {
-  $("refreshMembersBtn").addEventListener("click", loadAdminDashboard);
+  $("refreshMembersBtn").addEventListener("click", () => loadAdminDashboard());
   $("memberSearchInput").addEventListener("input", filterMemberRows);
   $("openAddMemberBtn").addEventListener("click", () => openMemberModal(null));
   $("memberModalCloseBtn").addEventListener("click", () => toggleModal("memberModal", false));
@@ -2048,12 +2049,16 @@ async function init() {
     const data = await api("/api/sessions/votes").catch(() => null);
     if (data) renderAdminVoteList(data.sessions || []);
   });
+  // Danh sách đăng nhập chỉ cần khi chưa đăng nhập, không bắt trang chủ phải chờ.
+  const loginOptions = loadLoginOptions({ loading: false }).catch(() => {});
   try {
-    await Promise.all([loadLoginOptions(), window.AppTheme.ready]);
     await loadDashboard();
     showAppMode();
     if (state.auth?.role === "user") window.registerPush?.({ prompt: false }).catch(() => {});
   } catch (_error) {
+    bumpLoading(1);
+    await Promise.all([loginOptions, window.AppTheme.ready]);
+    bumpLoading(-1);
     showLoginMode();
   }
 }

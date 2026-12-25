@@ -1,6 +1,5 @@
 const fs = require("fs");
 const crypto = require("crypto");
-const { google } = require("googleapis");
 const { calculateSession } = require("./calc");
 const {
   GOOGLE_SHEET_ID,
@@ -150,6 +149,8 @@ async function getClient() {
   }
 
   const credentials = loadCredentials();
+  // Thư viện nặng, chỉ nạp khi đồng bộ để app khởi động nhanh.
+  const { google } = require("googleapis");
   const auth = new google.auth.GoogleAuth({
     credentials,
     scopes: ["https://www.googleapis.com/auth/spreadsheets"]
