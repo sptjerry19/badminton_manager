@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { pool, createMember, getMembers, upsertMemberContact, updateMemberProfile } = require("./postgres");
+const { pool, createMember, getMembers, verifyMemberLogin, updateMemberProfile } = require("./postgres");
 const { generateRoundRobin } = require("./tournament-draw");
 
 const EVENT_IDS = ["MD", "XD", "WD"];
@@ -187,13 +187,7 @@ async function registerTournamentMember({ name, phoneNumber }) {
 }
 
 async function loginTournamentMember({ memberName, phoneNumber }) {
-  const safeName = String(memberName || "").trim();
-  const phone = normalizePhone(phoneNumber);
-  if (!safeName || !phone) throw new Error("Cần chọn thành viên và nhập số điện thoại.");
-  const member = await findMemberByName(safeName);
-  if (!member || !member.active) throw new Error("Thành viên không tồn tại hoặc đã bị khóa.");
-  await upsertMemberContact(member.name, phone);
-  return findMemberByName(member.name);
+  return verifyMemberLogin(memberName, phoneNumber);
 }
 
 async function completeTournamentProfile(memberName, payload) {
@@ -229,7 +223,7 @@ async function completeTournamentProfile(memberName, payload) {
     active: true
   });
 
-  const updated = await findMemberByName(nextName);
+  const updated = await findMemberById(member.memberId);
   const ts = nowIso();
   const existingReg = await getRegistration(updated.memberId);
   const nextStatus =

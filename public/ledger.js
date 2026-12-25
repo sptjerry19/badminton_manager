@@ -4,12 +4,14 @@
   const ledger = {
     role: "",
     memberName: "",
+    memberId: "",
     members: [],
     sessions: [],
     credits: new Map(),
     creditRows: [],
     selected: new Set(),
     guests: [],
+    guestHosts: new Map(), // tên khách (chữ thường) -> memberId của người dẫn
     voteSessionId: "",
     voteLabel: "",
     highlightId: "",
@@ -86,6 +88,9 @@
   const q = (root, selector) => root?.querySelector(selector) || null;
 
   const guestTag = '<span class="badge badge-guest">GL</span>';
+  const memberNameOf = (id) => ledger.members.find((member) => member.memberId === id)?.name || "";
+  const hostNote = (hostId) => (hostId ? ` <small>${esc(memberNameOf(hostId) || "Thành viên")} trả</small>` : "");
+  const hostOf = (guestName) => ledger.guestHosts.get(guestName.toLowerCase()) || "";
 
   // ---------- Nhập tiền ----------
 
@@ -212,7 +217,7 @@
     q(root, "[data-guests]").innerHTML = ledger.guests
       .map(
         (name) =>
-          `<button type="button" class="member-chip guest selected" data-guest="${esc(name)}" title="Bấm để bỏ">${avatar(name, "sm")}${esc(name)} ${guestTag}${icon("close", 14)}</button>`
+          `<button type="button" class="member-chip guest selected" data-guest="${esc(name)}" title="Bấm để bỏ">${avatar(name, "sm")}${esc(name)} ${guestTag}${hostNote(hostOf(name))}${icon("close", 14)}</button>`
       )
       .join("");
   }
@@ -236,7 +241,7 @@
     node.innerHTML = people
       .map(
         (person, index) =>
-          `<li><span>${esc(person.name)} ${person.guest ? guestTag : ""}</span><b>${money(shares[index])}</b></li>`
+          `<li><span>${esc(person.name)} ${person.guest ? guestTag + hostNote(hostOf(person.name)) : ""}</span><b>${money(shares[index])}</b></li>`
       )
       .join("");
   }
@@ -253,6 +258,7 @@
     if (!form) return;
     ledger.selected.clear();
     ledger.guests = [];
+    ledger.guestHosts.clear();
     ledger.voteSessionId = "";
     ledger.voteLabel = "";
     form.reset();
@@ -320,6 +326,7 @@
       if (!chip) return;
       const name = chip.dataset.guest.toLowerCase();
       ledger.guests = ledger.guests.filter((guest) => guest.toLowerCase() !== name);
+      ledger.guestHosts.delete(name);
       paintGuests();
       paintPreview();
     });
@@ -348,7 +355,7 @@
             extraNote: form.extraNote.value.trim(),
             voteSessionId: ledger.voteSessionId,
             memberIds: [...ledger.selected],
-            guestNames: [...ledger.guests]
+            guestNames: ledger.guests.map((name) => ({ name, invitedBy: hostOf(name) }))
           }
         });
         ledger.highlightId = data.session?.id || "";
@@ -451,7 +458,7 @@
         if (!groups.has(key)) {
           groups.set(key, {
             memberId: share.memberId || "",
-            memberName: share.memberName,
+            memberName: memberNameOf(share.memberId) || share.memberName,
             unpaid: 0,
             unpaidCount: 0,
             credit: share.memberId ? ledger.credits.get(share.memberId) || 0 : 0
@@ -534,7 +541,7 @@
             ? `Chưa trả ${money(person.unpaid)} + nợ ghi thêm ${money(-person.credit)}`
             : `Chưa trả ${money(person.unpaid)} − nạp trước ${money(person.credit)}`
           : person.unpaidCount
-            ? `${person.unpaidCount} buổi chưa thanh toán`
+            ? `${person.unpaidCount} khoản chưa thanh toán`
             : "Đã thanh toán hết";
         const amount = person.balance < 0 ? `Dư ${money(-person.balance)}` : money(person.balance);
         const tone = person.balance > 0 ? "negative" : "positive";
@@ -575,7 +582,7 @@
       .map(
         (share) => `
           <p>
-            <span>${avatar(share.memberName, "sm")}${esc(share.memberName)} ${share.memberId ? "" : guestTag}</span>
+            <span>${avatar(share.memberName, "sm")}${esc(share.memberName)} ${share.guest || !share.memberId ? guestTag + hostNote(share.memberId) : ""}</span>
             <b>${money(share.shareAmount)}</b>
             ${shareStatusHtml(share)}
           </p>
@@ -608,6 +615,11 @@
     `;
   }
 
+  function isMine(share) {
+    if (share.memberId && ledger.memberId) return share.memberId === ledger.memberId;
+    return String(share.memberName || "").trim().toLowerCase() === ledger.memberName.trim().toLowerCase();
+  }
+
   function filteredSessions() {
     const personal = ledger.role !== "admin";
     const root = q(ledger.ledgerRoot, "[data-session-filters]");
@@ -617,7 +629,7 @@
       onChange: () => personal ? paintPersonal() : paintSessions()
     });
     return ledger.sessions.filter((session) => filter.matchesDate(session.date) && (
-      personal ? (session.shares || []).some((share) => String(share.memberName || "").trim().toLowerCase() === ledger.memberName.trim().toLowerCase())
+      personal ? (session.shares || []).some(isMine)
         : !filter.member || (session.shares || []).some((share) => filter.matchesName(share.memberName))
     ));
   }
@@ -637,11 +649,10 @@
   }
 
   function myShares(sessions = ledger.sessions) {
-    const nameCi = String(ledger.memberName || "").trim().toLowerCase();
     const rows = [];
     sessions.forEach((session) => {
       (session.shares || []).forEach((share) => {
-        if (String(share.memberName || "").trim().toLowerCase() === nameCi) rows.push({ session, share });
+        if (isMine(share)) rows.push({ session, share });
       });
     });
     return rows;
@@ -663,8 +674,8 @@
           <div class="ledger-item">
             <div class="date-tile"><b>${esc(parts.day)}</b><span>TH ${esc(parts.month)}</span></div>
             <div class="ledger-main">
-              <b>${esc(session.court)}</b>
-              <small>Sân ${money(session.courtFee)} · Cầu ${money(session.shuttleFee)}${extra} · ${(session.shares || []).length} người</small>
+              <b>${esc(session.court)}${share.guest ? ` · khách ${esc(share.memberName)}` : ""}</b>
+              <small>Sân ${money(session.courtFee)} · Cầu ${money(session.shuttleFee)}${extra} · ${session.peopleCount ?? (session.shares || []).length} người</small>
             </div>
             <div class="ledger-price">
               <b>${money(share.shareAmount)}</b>
@@ -794,11 +805,13 @@
     ledger.role = data.role || "";
     ledger.memberName = data.memberName || "";
     ledger.members = Array.isArray(data.members) ? data.members : [];
+    ledger.memberId = data.memberId || "";
     ledger.sessions = Array.isArray(data.sessions) ? data.sessions : [];
     ledger.creditRows = data.credits || [];
     ledger.credits = new Map(ledger.creditRows.map((item) => [item.memberId, Number(item.balance) || 0]));
     paintMembers();
     paintLedger();
+    ledger.onChange?.({ type: "loaded", claims: data.claims });
     return data;
   }
 
@@ -821,7 +834,7 @@
   }
 
   // Điền sẵn form nhập tiền từ một buổi vote đã chốt.
-  function prefill({ date, court, memberIds, guestNames, voteSessionId, label }) {
+  function prefill({ date, court, memberIds, guests, voteSessionId, label }) {
     const form = q(ledger.entryRoot, "[data-ledger-form]");
     if (!form) return;
     resetEntry();
@@ -829,7 +842,10 @@
     if (court) form.court.value = court;
     const known = new Set(ledger.members.map((member) => member.memberId));
     (memberIds || []).forEach((id) => known.has(id) && ledger.selected.add(id));
-    (guestNames || []).forEach((name) => addGuestName(name));
+    (guests || []).forEach(({ name, invitedBy }) => {
+      addGuestName(name);
+      if (known.has(invitedBy)) ledger.guestHosts.set(name.toLowerCase(), invitedBy);
+    });
     ledger.voteSessionId = voteSessionId || "";
     ledger.voteLabel = label || "";
     paintVoteLink();

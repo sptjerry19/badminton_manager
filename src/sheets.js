@@ -41,10 +41,12 @@ const HEADERS = {
     "shuttlecockCost",
     "totalCost",
     "createdBy",
-    "createdAt"
+    "createdAt",
+    "voteDeadline",
+    "maxPlayers"
   ],
   Participants: ["sessionId", "date", "name", "type", "gender", "present", "amount", "note"],
-  SessionParticipants: ["sessionId", "memberId", "memberName", "status", "respondedAt"],
+  SessionParticipants: ["sessionId", "memberId", "memberName", "status", "respondedAt", "participantType", "participantLevel", "invitedBy"],
   Polls: ["pollId", "sessionId", "question", "createdAt"],
   PollAnswers: ["pollId", "sessionId", "memberId", "memberName", "answer", "answeredAt"],
   Payments: ["paymentId", "date", "memberId", "memberName", "amount", "note", "createdAt"],
@@ -967,9 +969,9 @@ async function getSnapshotFromSheets() {
   return {
     config: rowsToObjects(await readRows(`${SHEETS.config}!A1:B1000`)),
     members: rowsToObjects(await readRows(`${SHEETS.members}!A1:K10000`)),
-    sessions: rowsToObjects(await readRows(`${SHEETS.sessions}!A1:K50000`)),
+    sessions: rowsToObjects(await readRows(`${SHEETS.sessions}!A1:M50000`)),
     participants: rowsToObjects(await readRows(`${SHEETS.participants}!A1:H100000`)),
-    sessionParticipants: rowsToObjects(await readRows(`${SHEETS.sessionParticipants}!A1:E100000`)),
+    sessionParticipants: rowsToObjects(await readRows(`${SHEETS.sessionParticipants}!A1:H100000`)),
     polls: rowsToObjects(await readRows(`${SHEETS.polls}!A1:D50000`)),
     pollAnswers: rowsToObjects(await readRows(`${SHEETS.pollAnswers}!A1:F100000`)),
     payments: rowsToObjects(await readRows(`${SHEETS.payments}!A1:G100000`)),

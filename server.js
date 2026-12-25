@@ -27,7 +27,7 @@ const {
   cancelVoteSession,
   setVoteLocked,
   bookVoteSession,
-  upsertMemberContact,
+  verifyMemberLogin,
   updateMemberLevel,
   createMember,
   updateMemberProfile,
@@ -35,9 +35,12 @@ const {
   respondToSession,
   answerPoll,
   addGuestToSession,
+  removeGuestFromSession,
+  updateSessionLimits,
   getPairHistoryCount,
   recordMatchPairs,
-  replaceGeneratedMatchesForDate,
+  replaceGeneratedMatches,
+  setMatchResult,
   getGeneratedMatchesByDate,
   getMonthlyReport,
   getMemberHistory,
@@ -50,6 +53,7 @@ const {
   settleBasicPerson,
   deleteBasicSession,
   upsertPushToken,
+  setAdminPushToken,
   getPushMutes,
   setPushEnabled,
   setPushRecipients,
@@ -63,6 +67,20 @@ const {
   createNotice,
   pool,
 } = require("./src/postgres");
+const {
+  listPendingClaims,
+  getLatestClaim,
+  createClaim,
+  resolveClaim,
+  listSchedules,
+  createSchedule,
+  deleteSchedule,
+  createDueSessions,
+  getUnansweredMemberIds,
+  getSessionsClosingSoon,
+  getRankings,
+  getMemberActivity,
+} = require("./src/club");
 const { syncSnapshotToSheets, getSnapshotFromSheets } = require("./src/sheets");
 const {
   getTournamentBootstrap,
@@ -231,7 +249,6 @@ app.get("/api/login-options", async (_req, res) => {
         memberId: member.memberId,
         name: member.name,
         type: member.type || "GL",
-        phoneNumber: member.phoneNumber || "",
       })),
     });
   } catch (error) {
@@ -261,23 +278,7 @@ app.post("/api/login", (req, res) => {
 
   return ensureInitialized()
     .then(async () => {
-      const memberName = String(req.body?.memberName || "").trim();
-      const phoneNumber = String(req.body?.phoneNumber || "").trim();
-      if (!memberName || !phoneNumber) {
-        return res
-          .status(400)
-          .json({ message: "Bạn cần chọn thành viên và nhập số điện thoại." });
-      }
-      const members = (await getMembers()).filter((member) => member.active);
-      const member = members.find(
-        (item) => item.name.toLowerCase() === memberName.toLowerCase(),
-      );
-      if (!member)
-        return res
-          .status(404)
-          .json({ message: "Thành viên không tồn tại hoặc đã bị khóa." });
-
-      await upsertMemberContact(member.name, phoneNumber);
+      const member = await verifyMemberLogin(req.body?.memberName, req.body?.phoneNumber);
       req.session.authenticated = true;
       req.session.role = "user";
       req.session.memberName = member.name;
@@ -302,16 +303,18 @@ app.get("/api/bootstrap", requireAuth, async (req, res) => {
     const role = req.session.role;
     const memberName = req.session.memberName || "";
     if (role === "admin") {
-      const [members, sessions, voteSessions] = await Promise.all([
+      const [members, sessions, voteSessions, claims] = await Promise.all([
         getMembers(),
         getRecentSessions(30),
         listVoteSessions({ includeCancelled: true, limit: null }),
+        listPendingClaims(),
       ]);
       return res.json({
         auth: { role },
         members,
         sessions,
         voteSessions,
+        claims,
       });
     }
 
@@ -599,6 +602,46 @@ async function notifyActiveMembers(message, onlyMemberIds = null) {
   return notificationService.broadcast(members, () => message);
 }
 
+// Thông báo kèm theo một thao tác đã lưu xong: lỗi gửi không được làm hỏng thao tác đó.
+async function pushQuietly(send) {
+  try {
+    return await send();
+  } catch (error) {
+    console.error("Không gửi được thông báo:", error.message);
+    return { configured: true, sent: 0, failed: 1 };
+  }
+}
+
+function notifyAdmin(message) {
+  return pushQuietly(() => notificationService.broadcast([{ memberId: "@admin" }], () => message));
+}
+
+function sessionLabel(session) {
+  return [`${formatPlayDateShort(session.date)} ${session.time || ""}`.trim(), session.location].filter(Boolean).join(" · ");
+}
+
+// Người từ hàng chờ lên có chỗ; khách thì báo cho người dẫn.
+async function notifyPromoted(sessionId, promoted) {
+  if (!promoted?.length) return;
+  await pushQuietly(async () => {
+    const label = sessionLabel(await getSessionById(sessionId));
+    for (const item of promoted) {
+      const target = item.invitedBy || item.memberId;
+      const who = item.invitedBy ? `Khách ${item.memberName} của bạn` : "Bạn";
+      await notifyActiveMembers(`${who} đã có chỗ trong buổi ${label}.`, [target]);
+    }
+  });
+}
+
+async function notifyUnanswered(session) {
+  const ids = await getUnansweredMemberIds(session.sessionId);
+  const until = session.voteDeadline
+    ? ` Hạn vote: ${new Date(session.voteDeadline).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", hour: "2-digit", minute: "2-digit", day: "numeric", month: "numeric" })}.`
+    : "";
+  const push = await notifyActiveMembers(`Bạn chưa trả lời buổi ${sessionLabel(session)}.${until} Vào app chọn Có hoặc Không nhé.`, ids);
+  return { ...push, unanswered: ids.length };
+}
+
 function notifyBasicSession(session) {
   return notifyActiveMembers(
     basicCourtNotice(session),
@@ -806,10 +849,15 @@ app.post(
         pollAnswer,
         isAdmin: req.session.role === "admin",
       });
+      await notifyPromoted(sessionId, result.promoted);
+      const guests = result.guestsOut ? ` Đã bỏ ${result.guestsOut} khách đi cùng.` : "";
       return res.json({
         ok: true,
         result,
-        message: "Đã ghi nhận lựa chọn tham gia.",
+        message:
+          result.status === "waiting"
+            ? `Buổi này đã đủ chỗ. Bạn đang ở hàng chờ số ${result.position}.`
+            : `Đã ghi nhận: ${result.status === "yes" ? "tham gia" : "không tham gia"}.${guests}`,
       });
     } catch (error) {
       return res.status(400).json({ message: error.message });
@@ -897,33 +945,102 @@ app.get(
   },
 );
 
-app.post(
-  "/api/sessions/:sessionId/guests",
-  requireAuth,
-  requireRole(["admin"]),
-  async (req, res) => {
-    try {
-      const sessionId = String(req.params.sessionId || "").trim();
-      const guestName = String(req.body?.guestName || "").trim();
-      const level = Number(req.body?.level || 5);
-      const status = String(req.body?.status || "yes").trim();
-      const result = await addGuestToSession({
-        sessionId,
-        guestName,
-        level,
-        status,
-        isAdmin: true,
-      });
-      return res.json({
-        ok: true,
-        result,
-        message: "Đã thêm/cập nhật GL cho buổi này.",
-      });
-    } catch (error) {
-      return res.status(400).json({ message: error.message });
-    }
-  },
-);
+app.post("/api/sessions/:sessionId/guests", requireAuth, async (req, res) => {
+  try {
+    const isAdmin = req.session.role === "admin";
+    const result = await addGuestToSession({
+      sessionId: req.params.sessionId,
+      guestName: req.body?.guestName,
+      level: Number(req.body?.level || 5),
+      status: isAdmin ? req.body?.status : "yes",
+      isAdmin,
+      inviterName: req.session.memberName,
+    });
+    await notifyPromoted(req.params.sessionId, result.promoted);
+    return res.json({ ok: true, result, message: `Đã lưu khách ${result.guestName}.` });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.delete("/api/sessions/:sessionId/guests/:guestId", requireAuth, async (req, res) => {
+  try {
+    const result = await removeGuestFromSession({
+      sessionId: req.params.sessionId,
+      guestId: req.params.guestId,
+      isAdmin: req.session.role === "admin",
+      inviterName: req.session.memberName,
+    });
+    await notifyPromoted(req.params.sessionId, result.promoted);
+    return res.json({ ok: true, message: `Đã bỏ khách ${result.guestName}.` });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.patch("/api/sessions/:sessionId/limits", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    const { session, promoted } = await updateSessionLimits(req.params.sessionId, req.body || {});
+    await notifyPromoted(req.params.sessionId, promoted);
+    return res.json({ ok: true, session, message: "Đã lưu hạn vote và số chỗ." });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.post("/api/sessions/:sessionId/remind", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    const session = await getSessionById(req.params.sessionId);
+    if (!session || session.voteStatus === "cancelled")
+      return res.status(400).json({ message: "Buổi này không còn mở vote." });
+    const push = await notifyUnanswered(session);
+    return res.json({
+      ok: true,
+      push,
+      message: push.unanswered ? describePush(`${push.unanswered} người chưa trả lời.`, push) : "Mọi người đã trả lời hết.",
+    });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.get("/api/schedules", requireAuth, requireRole(["admin"]), async (_req, res) => {
+  try {
+    return res.json({ schedules: await listSchedules() });
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+});
+
+async function openDueSessions() {
+  const created = await createDueSessions();
+  for (const session of created) await pushQuietly(() => notifyActiveMembers(courtNotice(session)));
+  return created;
+}
+
+app.post("/api/schedules", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    await createSchedule(req.body || {});
+    const created = await openDueSessions();
+    return res.json({
+      ok: true,
+      schedules: await listSchedules(),
+      created: created.length,
+      message: created.length ? `Đã lưu lịch và tạo buổi ${sessionLabel(created[0])}.` : "Đã lưu lịch cố định.",
+    });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.delete("/api/schedules/:scheduleId", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    await deleteSchedule(req.params.scheduleId);
+    return res.json({ ok: true, schedules: await listSchedules(), message: "Đã xóa lịch cố định." });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
 
 app.post(
   "/api/sessions/:sessionId/matches",
@@ -973,7 +1090,7 @@ app.post(
       const roundCount = Math.max(1, Number(req.body?.roundCount || 2));
       const rounds = generateMatchPlan(players, pairHistory, roundCount);
       await recordMatchPairs(sessionId, rounds, buildPairKey);
-      await replaceGeneratedMatchesForDate(sessionId, sessionItem.date, rounds);
+      await replaceGeneratedMatches(sessionId, sessionItem.date, rounds);
 
       return res.json({ ok: true, matchDate: sessionItem.date, rounds });
     } catch (error) {
@@ -987,11 +1104,68 @@ app.get("/api/matches", requireAuth, async (req, res) => {
     const date =
       String(req.query.date || "").trim() ||
       new Date().toISOString().slice(0, 10);
-    const plan = await getGeneratedMatchesByDate(date);
+    const plan = await getGeneratedMatchesByDate(date, String(req.query.sessionId || ""));
     return res.json({
       date,
       matches: plan.matches,
       waitingByRound: plan.waitingByRound,
+    });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.patch("/api/matches/:matchId/result", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    await setMatchResult(req.params.matchId, req.body || {});
+    return res.json({ ok: true, message: req.body?.winner ? "Đã lưu kết quả, BXH đã cập nhật." : "Đã xóa kết quả." });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.get("/api/rankings", requireAuth, async (req, res) => {
+  try {
+    return res.json({ rankings: await getRankings(String(req.query.period || "month")) });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.get("/api/me/activity", requireAuth, requireRole(["user"]), async (req, res) => {
+  try {
+    return res.json(await getMemberActivity(req.session.memberName));
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.post("/api/payment-claims", requireAuth, requireRole(["user"]), async (req, res) => {
+  try {
+    const claim = await createClaim(req.session.memberName, req.body?.amount);
+    await notifyAdmin(`${claim.memberName} báo đã chuyển ${formatMoneyText(claim.amount)}. Vào Sổ nợ để xác nhận.`);
+    return res.json({ ok: true, claim, message: "Đã báo admin. Bạn sẽ nhận thông báo khi được xác nhận." });
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+app.patch("/api/payment-claims/:claimId", requireAuth, requireRole(["admin"]), async (req, res) => {
+  try {
+    const claim = await resolveClaim(req.params.claimId, req.body || {});
+    const amount = formatMoneyText(claim.amount);
+    await pushQuietly(() =>
+      notifyActiveMembers(
+        claim.status === "confirmed"
+          ? `Admin đã nhận ${amount} của bạn. Cảm ơn!`
+          : `Admin chưa xác nhận khoản ${amount} bạn báo.${claim.reason ? ` Lý do: ${claim.reason}` : ""}`,
+        [claim.memberId],
+      ),
+    );
+    return res.json({
+      ok: true,
+      claims: await listPendingClaims(),
+      message: claim.status === "confirmed" ? `Đã tất toán ${amount} cho ${claim.memberName}.` : `Đã từ chối yêu cầu của ${claim.memberName}.`,
     });
   } catch (error) {
     return res.status(400).json({ message: error.message });
@@ -1077,6 +1251,10 @@ app.get("/api/push/config", (_req, res) => {
 
 app.post("/api/push/subscribe", requireAuth, async (req, res) => {
   try {
+    if (req.session.role === "admin") {
+      await setAdminPushToken(req.body?.token);
+      return res.json({ ok: true, message: "Máy này sẽ nhận tin báo chuyển khoản." });
+    }
     const memberName = String(req.session.memberName || "").trim();
     if (!memberName) {
       return res.status(400).json({
@@ -1217,11 +1395,25 @@ app.get("/api/cron/today-play", async (req, res) => {
         .json({ message: "Unauthorized cron play reminder request." });
     }
     await ensureInitialized();
+    // Mỗi việc độc lập: một việc lỗi thì các việc còn lại vẫn chạy.
+    const attempt = (label, run) =>
+      run().catch((error) => {
+        console.error(`[cron] ${label}:`, error.message);
+        return { error: error.message };
+      });
+    const created = await attempt("lịch cố định", openDueSessions);
+    const reminded = await attempt("nhắc hạn vote", async () => {
+      const closing = await getSessionsClosingSoon();
+      for (const session of closing) await notifyUnanswered(session);
+      return closing.length;
+    });
     const plan = await getPlaysForDate();
     const count = plan.sessions.length + plan.basicSessions.length;
     if (!count) {
       return res.json({
         ok: true,
+        created,
+        reminded,
         skipped: true,
         date: plan.date,
         sent: 0,
@@ -1232,6 +1424,8 @@ app.get("/api/cron/today-play", async (req, res) => {
     const push = await notifyActiveMembers(todayPlayNotice(plan));
     return res.json({
       ok: true,
+      created,
+      reminded,
       skipped: false,
       date: plan.date,
       sessions: count,
@@ -1329,9 +1523,30 @@ app.get("/api/basic", requireAuth, async (req, res) => {
       getBasicLedger(),
       getMemberCreditSummary(),
     ]);
+    if (req.session.role !== "admin") {
+      const me = members.find(
+        (member) => member.name.toLowerCase() === String(req.session.memberName || "").toLowerCase(),
+      );
+      if (!me) return res.status(404).json({ message: "Không tìm thấy thành viên." });
+      // Khoản cũ không có memberId (từng là khách trùng tên) vẫn hiện như trước.
+      const isMine = (share) =>
+        share.memberId ? share.memberId === me.memberId : share.memberName.toLowerCase() === me.name.toLowerCase();
+      return res.json({
+        role: "user",
+        memberId: me.memberId,
+        memberName: me.name,
+        members: [{ memberId: me.memberId, name: me.name }],
+        sessions: sessions
+          .filter((session) => session.shares.some(isMine))
+          .map((session) => ({ ...session, peopleCount: session.shares.length, shares: session.shares.filter(isMine) })),
+        credits: creditSummary.balances.filter((item) => item.memberId === me.memberId),
+        claim: await getLatestClaim(me.memberId),
+      });
+    }
     return res.json({
       role: req.session.role,
-      memberName: req.session.memberName || "",
+      memberName: "",
+      claims: await listPendingClaims(),
       members: members
         .filter((member) => member.active)
         .map((member) => ({ memberId: member.memberId, name: member.name })),

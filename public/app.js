@@ -13,6 +13,7 @@ const state = {
   sessionDetailId: "",
   guestSessionId: "",
   userBasicBalance: 0,
+  limitsSessionId: "",
   notices: [],
   pendingApiCalls: 0
 };
@@ -266,7 +267,7 @@ function memberRowHtml(member) {
   const id = escapeHtmlText(member.memberId);
   return `<div data-member-row="${escapeHtmlText(String(member.name || "").toLowerCase())}">
       ${avatar(member.name)}
-      <span title="${escapeHtmlText(member.phoneNumber || "")}"><b>${escapeHtmlText(member.name)}</b><small>${escapeHtmlText(meta)}</small>${member.phoneNumber ? `<small>${escapeHtmlText(member.phoneNumber)}</small>` : ""}</span>
+      <span title="${escapeHtmlText(member.phoneNumber || "Chưa có SĐT nên chưa đăng nhập được")}"><b>${escapeHtmlText(member.name)}</b><small>${escapeHtmlText(meta)}</small><small${member.phoneNumber ? "" : ` class="negative"`}>${escapeHtmlText(member.phoneNumber || "Thiếu SĐT")}</small></span>
       <span class="badge ${member.active ? "badge-green" : "badge-neutral"}">${member.active ? "Active" : "Nghỉ"}</span>
       <button type="button" class="icon-btn edit-member-btn" data-member-id="${id}" aria-label="Sửa">${icon("edit", 15)}</button>
       <button type="button" class="icon-btn danger delete-member-btn" data-member-id="${id}" aria-label="Xóa">${icon("trash", 15)}</button>
@@ -356,16 +357,41 @@ function voteCounts(session) {
   return {
     members,
     yes,
+    waiting: members.filter((member) => member.status === "waiting").sort(byTurn),
     guestsYes,
     membersYes: yes.length - guestsYes,
     stats: session.stats || { yes: 0, no: 0, pending: 0 }
   };
 }
 
+function byTurn(a, b) {
+  return String(a.respondedAt || "").localeCompare(String(b.respondedAt || ""));
+}
+
+function voteExpired(session) {
+  return Boolean(session?.voteDeadline) && new Date(session.voteDeadline) <= new Date();
+}
+
 function voteFrozenForUser(session) {
   if (!session) return false;
   const status = String(session.voteStatus || "open").toLowerCase();
-  return Boolean(session.voteLocked) && (status === "open" || status === "booked");
+  return (Boolean(session.voteLocked) || voteExpired(session)) && (status === "open" || status === "booked");
+}
+
+function frozenText(session) {
+  return `${session?.voteLocked ? "Admin đã khóa vote cho buổi này." : "Đã hết hạn vote cho buổi này."} Liên hệ admin nếu cần đổi lựa chọn.`;
+}
+
+function limitsText(session) {
+  const deadline = session.voteDeadline
+    ? `Hạn vote ${new Date(session.voteDeadline).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", hour: "2-digit", minute: "2-digit", day: "numeric", month: "numeric" })}${voteExpired(session) ? " (đã hết)" : ""}`
+    : "";
+  return [deadline, session.maxPlayers ? `Tối đa ${session.maxPlayers} người` : ""].filter(Boolean).join(" · ");
+}
+
+function limitsLine(session) {
+  const text = limitsText(session);
+  return text ? `<p>${icon("clock", 16)} ${escapeHtmlText(text)}</p>` : "";
 }
 
 // Popup nhắc phản hồi khi user còn "pending" ở buổi sắp tới.
@@ -380,7 +406,8 @@ function renderUpcoming(session) {
   $("attendanceModalInfo").innerHTML = [
     `<p>${icon("calendar", 17)} ${escapeHtmlText(`${bits.weekday}, ${bits.short}`)} · ${escapeHtmlText(session.time || "")}</p>`,
     session.location ? `<p>${icon("map", 17)} ${escapeHtmlText(session.location)}</p>` : "",
-    session.note ? `<p>${icon("sparkle", 17)} ${escapeHtmlText(session.note)}</p>` : ""
+    session.note ? `<p>${icon("sparkle", 17)} ${escapeHtmlText(session.note)}</p>` : "",
+    limitsLine(session)
   ].join("");
   setMessage("attendanceModalMessage", "");
 
@@ -395,10 +422,10 @@ function adminMemberChip(session, member, editable) {
   const guest = isGuest(member);
   const cls = `member-chip is-${member.status}${guest ? " guest" : ""}`;
   const inner = `${avatar(member.name, "sm")}${escapeHtmlText(member.name)}${
-    guest ? ` <span class="badge badge-guest">GL</span>` : ""
-  }${member.status === "yes" ? icon("check", 14) : ""}`;
+    guest ? ` <span class="badge badge-guest">GL${member.inviterName ? ` · ${escapeHtmlText(givenName(member.inviterName))}` : ""}</span>` : ""
+  }${member.status === "waiting" ? ` <span class="badge badge-yellow">Chờ</span>` : ""}${member.status === "yes" ? icon("check", 14) : ""}`;
   if (!editable) return `<span class="${cls}">${inner}</span>`;
-  const title = member.status === "yes" ? "Bấm để chuyển sang Không" : "Bấm để chuyển sang Tham gia";
+  const title = ["yes", "waiting"].includes(member.status) ? "Bấm để chuyển sang Không" : "Bấm để chuyển sang Tham gia";
   return `<button type="button" class="${cls}" title="${title}" data-action="${guest ? "toggle-guest" : "toggle-member"}" data-session="${escapeHtmlText(session.sessionId)}" data-member="${escapeHtmlText(member.name)}" data-level="${escapeHtmlText(member.level ?? "")}" data-status="${member.status}">${inner}</button>`;
 }
 
@@ -411,7 +438,7 @@ function filteredVoteSessions(sessions, personal) {
   });
   return sessions.filter((session) => filter.matchesDate(session.date) && (
     !filter.member || (personal
-      ? session.myStatus === "yes"
+      ? ["yes", "waiting"].includes(session.myStatus)
       : (session.members || []).some((member) => member.status === "yes" && filter.matchesName(member.name)))
   ));
 }
@@ -426,7 +453,7 @@ function renderAdminVoteList(sessions) {
     return;
   }
 
-  const order = { yes: 0, pending: 1, no: 2 };
+  const order = { yes: 0, waiting: 1, pending: 2, no: 3 };
   container.innerHTML = filtered
     .map((session) => {
       const status = String(session.voteStatus || "open").toLowerCase();
@@ -452,6 +479,8 @@ function renderAdminVoteList(sessions) {
       const actions = active
         ? `<div class="admin-actions">
             ${lockBtn}
+            <button type="button" class="btn btn-ghost" data-action="edit-limits" data-session="${sid}">${icon("clock", 18)}<span>Hạn &amp; số chỗ</span></button>
+            ${!voteLocked && counts.stats.pending ? `<button type="button" class="btn btn-ghost" data-action="remind-vote" data-session="${sid}">${icon("bell", 18)}<span>Nhắc người chưa vote</span></button>` : ""}
             <label class="btn btn-ghost upload-btn">
               ${icon("camera")}<span>${status === "booked" ? "Đổi ảnh sân" : "Đã đặt sân"}</span>
               <input type="file" accept="image/*" data-action="book-vote" data-session="${sid}" />
@@ -468,6 +497,7 @@ function renderAdminVoteList(sessions) {
             <h3>${escapeHtmlText(bits.weekday)} · ${escapeHtmlText(session.time || "Chưa có giờ")}</h3>
             <p>${icon("map", 16)} ${escapeHtmlText(session.location || "Chưa có địa điểm")}</p>
             ${session.note ? `<p>${icon("sparkle", 16)} ${escapeHtmlText(session.note)}</p>` : ""}
+            ${limitsLine(session)}
           </div>
           ${thumb}
         </div>
@@ -475,6 +505,7 @@ function renderAdminVoteList(sessions) {
           <span><b>${counts.stats.yes || 0}</b> tham gia</span>
           <span>${counts.membersYes} thành viên</span>
           <span>${counts.guestsYes} giao lưu</span>
+          ${counts.waiting.length ? `<span><b>${counts.waiting.length}</b> chờ chỗ</span>` : ""}
           <span>${counts.stats.no || 0} không · ${counts.stats.pending || 0} chưa trả lời</span>
         </div>
         <div class="member-chips">
@@ -508,6 +539,16 @@ function renderUserVoteList(sessions) {
       const counts = voteCounts(session);
       const shown = counts.yes.slice(0, 6);
       const more = counts.yes.length - shown.length;
+      const going = ["yes", "waiting"].includes(myStatus);
+      const me = String(state.auth?.memberName || "").toLowerCase();
+      const queue = counts.waiting.findIndex((member) => member.name.toLowerCase() === me) + 1;
+      const myGuests = counts.members.filter((member) => isGuest(member) && String(member.inviterName || "").toLowerCase() === me && member.status !== "no");
+      const guestBar = going && !frozen
+        ? `<div class="member-chips guest-bar">
+            ${myGuests.map((member) => `<button type="button" class="member-chip guest" data-action="remove-guest" data-session="${sid}" data-guest="${escapeHtmlText(member.memberId)}" data-name="${escapeHtmlText(member.name)}" aria-label="Bỏ khách ${escapeHtmlText(member.name)}">${avatar(member.name, "sm")}${escapeHtmlText(member.name)}${member.status === "waiting" ? ` <span class="badge badge-yellow">Chờ</span>` : ""}${icon("close", 14)}</button>`).join("")}
+            <button type="button" class="add-chip" data-action="add-guest" data-session="${sid}">${icon("plus", 16)} Dẫn khách</button>
+          </div>`
+        : "";
       const photo = session.bookingImageUrl
         ? `<button type="button" class="session-photo" data-action="preview-booking" data-session="${sid}">
             <img src="${escapeHtmlText(session.bookingImageUrl)}" alt="Ảnh đặt sân" loading="lazy" />
@@ -526,6 +567,7 @@ function renderUserVoteList(sessions) {
               </div>
               <p>${icon("map", 16)} ${escapeHtmlText(session.location || "Chưa có địa điểm")}</p>
               ${session.note ? `<p class="note">${escapeHtmlText(session.note)}</p>` : ""}
+              ${limitsLine(session)}
             </div>
           </div>
           <button type="button" class="attendance" data-action="open-session-detail" data-session="${sid}">
@@ -534,14 +576,15 @@ function renderUserVoteList(sessions) {
               ${more > 0 ? `<span class="more-avatar">+${more}</span>` : ""}
             </div>
             <div class="attendance-meta">
-              <b>${counts.yes.length} tham gia</b>
+              <b>${counts.yes.length}${session.maxPlayers ? `/${session.maxPlayers}` : ""} tham gia${counts.waiting.length ? ` · ${counts.waiting.length} chờ` : ""}</b>
               <small>${counts.membersYes} thành viên + ${counts.guestsYes} giao lưu</small>
             </div>
             ${icon("chevron", 16)}
           </button>
-          <div class="vote-actions">${frozen ? `<p class="hint-line">Admin đã khóa vote cho buổi này. Bạn không thể đổi lựa chọn.</p>` : `<button type="button" class="btn vote-yes${myStatus === "yes" ? " is-picked" : ""}${myStatus === "no" ? " is-dimmed" : ""}" data-action="user-respond" data-status="yes" data-session="${sid}" aria-pressed="${myStatus === "yes"}">${icon("check")}<span>${myStatus === "yes" ? "Đã tham gia" : "Có tham gia"}</span></button>
-            <button type="button" class="btn vote-no${myStatus === "no" ? " is-picked" : ""}${myStatus === "yes" ? " is-dimmed" : ""}" data-action="user-respond" data-status="no" data-session="${sid}" aria-pressed="${myStatus === "no"}">${icon("close")}<span>${myStatus === "no" ? "Không tham gia" : "Không"}</span></button>`}
+          <div class="vote-actions">${frozen ? `<p class="hint-line">${frozenText(session)}</p>` : `<button type="button" class="btn vote-yes${going ? " is-picked" : ""}${myStatus === "no" ? " is-dimmed" : ""}" data-action="user-respond" data-status="yes" data-session="${sid}" aria-pressed="${going}">${icon("check")}<span>${myStatus === "waiting" ? `Chờ chỗ (số ${queue})` : going ? "Đã tham gia" : "Có tham gia"}</span></button>
+            <button type="button" class="btn vote-no${myStatus === "no" ? " is-picked" : ""}${going ? " is-dimmed" : ""}" data-action="user-respond" data-status="no" data-session="${sid}" aria-pressed="${myStatus === "no"}">${icon("close")}<span>${myStatus === "no" ? "Không tham gia" : "Không"}</span></button>`}
           </div>
+          ${guestBar}
         </div>
       </article>`;
     })
@@ -557,6 +600,7 @@ function openUserSessionDetail(sessionId) {
   const counts = voteCounts(session);
   const groups = [
     { key: "yes", title: "Tham gia", items: counts.members.filter((member) => member.status === "yes") },
+    ...(counts.waiting.length ? [{ key: "waiting", title: "Hàng chờ", items: counts.waiting }] : []),
     { key: "pending", title: "Chưa trả lời", items: counts.members.filter((member) => member.status === "pending") },
     { key: "no", title: "Không tham gia", items: counts.members.filter((member) => member.status === "no") }
   ];
@@ -566,12 +610,13 @@ function openUserSessionDetail(sessionId) {
     <span><b>${counts.stats.yes || 0}</b> tham gia</span>
     <span>${counts.membersYes} thành viên</span>
     <span>${counts.guestsYes} giao lưu</span>
+    ${counts.waiting.length ? `<span><b>${counts.waiting.length}</b> chờ chỗ</span>` : ""}
     <span>${counts.stats.no || 0} không · ${counts.stats.pending || 0} chưa trả lời</span>
   `;
   $("sessionDetailMembers").innerHTML = groups
     .map((group) => {
       const chips = group.items
-        .sort((a, b) => a.name.localeCompare(b.name, "vi"))
+        .sort(group.key === "waiting" ? byTurn : (a, b) => a.name.localeCompare(b.name, "vi"))
         .map((member) => adminMemberChip(session, member, false))
         .join("");
       return `<section class="session-detail-group">
@@ -674,6 +719,9 @@ function openGuestModal(sessionId) {
   $("guestNameInput").value = "";
   fillLevelSelect($("guestLevelInput"), 5);
   $("guestStatusInput").value = "yes";
+  const isAdmin = state.auth?.role === "admin";
+  $("guestStatusField").hidden = !isAdmin;
+  $("guestCostHint").hidden = isAdmin;
   $("guestHint").hidden = true;
   setMessage("guestMessage", "");
   $("guestNameSuggestions").innerHTML = [...knownGuests().values()]
@@ -706,7 +754,7 @@ async function submitGuest(event) {
     (member) => !isGuest(member) && member.name.toLowerCase() === guestName.toLowerCase()
   );
   if (clash) {
-    setMessage("guestMessage", `${clash.name} là thành viên trong nhóm — bấm vào tên trong danh sách để đổi trạng thái.`, true);
+    setMessage("guestMessage", `${clash.name} là thành viên trong nhóm, không thêm làm khách được.`, true);
     return;
   }
   try {
@@ -720,7 +768,7 @@ async function submitGuest(event) {
     });
     toggleModal("guestModal", false);
     showToast(`Đã thêm ${guestName} (Giao lưu)`);
-    await refreshAdminVotes();
+    await (state.auth?.role === "admin" ? refreshAdminVotes() : loadUserDashboard());
   } catch (error) {
     setMessage("guestMessage", error.message, true);
   }
@@ -728,14 +776,17 @@ async function submitGuest(event) {
 
 // ---------- Công nợ cá nhân ----------
 
-function summarizeBasicDebt(payload, memberName) {
-  const sessions = Array.isArray(payload?.sessions) ? payload.sessions : [];
-  const nameCi = String(memberName || "").trim().toLowerCase();
+function summarizeBasicDebt(payload, me) {
+  const nameCi = String(me.name || "").trim().toLowerCase();
   let lastDate = "";
   const mine = [];
-  sessions.forEach((session) => {
+  (payload.sessions || []).forEach((session) => {
     (session.shares || []).forEach((share) => {
-      if (String(share.memberName || "").trim().toLowerCase() !== nameCi) return;
+      const own =
+        share.memberId && me.memberId
+          ? share.memberId === me.memberId
+          : String(share.memberName || "").trim().toLowerCase() === nameCi;
+      if (!own) return;
       mine.push(share);
       if (!lastDate || String(session.date) > lastDate) lastDate = String(session.date || "");
     });
@@ -747,7 +798,7 @@ function summarizeBasicDebt(payload, memberName) {
   return { totalDue, totalPaid, count: mine.length, lastDate };
 }
 
-function renderUserDebt(myDebt, creditBalance = 0) {
+function renderUserDebt(myDebt, creditBalance = 0, claim = null) {
   const card = $("myDebtCard");
   const actionEl = $("myDebtQrActions");
   if (!card || !actionEl) return;
@@ -773,10 +824,19 @@ function renderUserDebt(myDebt, creditBalance = 0) {
   const updated = myDebt?.lastDate ? `Cập nhật sau buổi chơi ${dateBits(myDebt.lastDate).short}` : "Cập nhật từ sổ tiền sân";
   meta.textContent = `${updated} · Tổng ${money(totalDue)}, đã trả ${money(totalPaid)}${extraDebt ? ` · gồm ${money(extraDebt)} nợ ghi thêm` : ""}`;
   if (remaining > 0) {
-    badge.className = "badge badge-red";
-    badge.textContent = "Cần thanh toán";
+    const pending = claim?.status === "pending";
+    badge.className = `badge ${pending ? "badge-yellow" : "badge-red"}`;
+    badge.textContent = pending ? "Chờ xác nhận" : "Cần thanh toán";
     amount.textContent = `Đang nợ ${money(remaining)}`;
-    actionEl.innerHTML = `<button id="openQrBtn" type="button" class="btn">${icon("qr")}<span>Thanh toán bằng QR</span></button>`;
+    if (pending) {
+      actionEl.innerHTML = `<p class="balance-ok">Bạn đã báo chuyển ${money(claim.amount)}. Chờ admin xác nhận.</p>`;
+      return;
+    }
+    const rejected =
+      claim?.status === "rejected"
+        ? `<p class="balance-ok">Admin chưa xác nhận khoản ${money(claim.amount)} bạn báo.${claim.reason ? ` Lý do: ${escapeHtmlText(claim.reason)}` : ""}</p>`
+        : "";
+    actionEl.innerHTML = `${rejected}<button id="openQrBtn" type="button" class="btn">${icon("qr")}<span>Thanh toán bằng QR</span></button>`;
   } else if (remaining < 0) {
     badge.className = "badge badge-green";
     badge.textContent = "Dư tiền";
@@ -812,6 +872,7 @@ function openQrModal(memberName, balance) {
   $("qrDebtInfo").textContent = `Thu cong no cau long - ${memberName}`;
   $("qrImage").src = qrUrl;
   $("qrOpenTabLink").href = qrUrl;
+  setMessage("qrMessage", "");
   toggleModal("qrModal", true);
 }
 
@@ -823,19 +884,19 @@ async function submitAttendance(status, sessionIdOverride = "") {
   }
   const sess = state.voteSessions.find((item) => item.sessionId === sessionId);
   if (voteFrozenForUser(sess)) {
-    const msg = "Vote đã khóa. Liên hệ admin nếu cần đổi lựa chọn.";
+    const msg = frozenText(sess);
     setMessage("attendanceModalMessage", msg, true);
     setMessage("userVoteMessage", msg, true);
     return;
   }
   try {
     state.upcomingSessionId = sessionId;
-    await api(`/api/sessions/${encodeURIComponent(sessionId)}/respond`, {
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/respond`, {
       method: "POST",
       body: JSON.stringify({ status })
     });
     toggleModal("attendanceModal", false);
-    showToast(status === "yes" ? "Đã ghi nhận: bạn tham gia" : "Đã ghi nhận: bạn không tham gia");
+    showToast(data.message || (status === "yes" ? "Đã ghi nhận: bạn tham gia" : "Đã ghi nhận: bạn không tham gia"));
     setMessage("userVoteMessage", "");
     await loadUserDashboard();
   } catch (error) {
@@ -850,10 +911,10 @@ function teamLevel(team) {
   return (team || []).reduce((sum, player) => sum + (Number(player?.level) || 0), 0);
 }
 
-function teamBox(team, own, other) {
+function teamBox(team, own, other, won) {
   const names = (team || []).map((player) => escapeHtmlText(player?.name || "-")).join(" · ") || "-";
   const relation = own === other ? "Cân bằng" : own > other ? "Đội mạnh hơn" : "Đội yếu hơn";
-  return `<div class="team-box"><b>${names}</b><small>Tổng level ${own || "-"} · ${relation}</small></div>`;
+  return `<div class="team-box${won ? " is-winner" : ""}"><b>${names}</b><small>Tổng level ${own || "-"} · ${relation}</small></div>`;
 }
 
 function renderMatchTables(rounds = []) {
@@ -876,7 +937,8 @@ function renderMatchTables(rounds = []) {
               <span><b>Sân ${index + 1}</b> · Trận ${String(index + 1).padStart(2, "0")}</span>
               <span class="badge badge-neutral">Chênh ${match.levelDiff ?? Math.abs(a - b)}</span>
             </div>
-            <div class="team-row">${teamBox(match.teamA, a, b)}<span class="vs">VS</span>${teamBox(match.teamB, b, a)}</div>
+            <div class="team-row">${teamBox(match.teamA, a, b, match.winner === "A")}<span class="vs">VS</span>${teamBox(match.teamB, b, a, match.winner === "B")}</div>
+            ${matchResultHtml(match)}
           </article>`;
         })
         .join("");
@@ -892,12 +954,7 @@ function groupMatchesToRounds(matches = [], waitingByRound = {}) {
   matches.forEach((match) => {
     const key = Number(match.round || 1);
     if (!map.has(key)) map.set(key, []);
-    map.get(key).push({
-      id: match.id,
-      teamA: match.teamA || [],
-      teamB: match.teamB || [],
-      levelDiff: Number(match.levelDiff || 0)
-    });
+    map.get(key).push(match);
   });
   return Array.from(map.entries())
     .sort((a, b) => a[0] - b[0])
@@ -908,13 +965,13 @@ function groupMatchesToRounds(matches = [], waitingByRound = {}) {
     }));
 }
 
-async function loadMatchesForDate(date) {
-  if (!date) return { matches: [], waitingByRound: {} };
-  const data = await api(`/api/matches?date=${encodeURIComponent(date)}`);
-  return {
-    matches: data.matches || [],
-    waitingByRound: data.waitingByRound || {}
-  };
+// Nạp và vẽ các trận của buổi đang chọn ở mục Xếp trận.
+async function showSelectedMatches() {
+  const session = state.sessions.find((item) => item.sessionId === $("matchSessionSelect").value);
+  if (!session?.date) return renderMatchTables([]);
+  const query = new URLSearchParams({ date: session.date, sessionId: session.sessionId });
+  const data = await api(`/api/matches?${query}`);
+  renderMatchTables(groupMatchesToRounds(data.matches || [], data.waitingByRound || {}));
 }
 
 // ---------- Báo cáo ----------
@@ -1169,6 +1226,7 @@ function activateUserTab(tabId) {
   });
   paintUserHeader();
   window.scrollTo({ top: 0 });
+  if (tabId === "ranking") loadRanking($("userRankingTabContent")).catch((error) => showToast(error.message, true));
   if (tabId === "tournament") {
     mountTournamentPanel("user").catch((error) => {
       const mount = $("userTournamentMount");
@@ -1206,6 +1264,7 @@ function activateAdminTab(tabId) {
   });
   document.querySelector(`.admin-tabs [data-admin-tab="${tabId}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
 
+  if (tabId === "ranking") loadRanking($("rankingTabContent")).catch((error) => showToast(error.message, true));
   if (tabId === "history") loadPaymentHistory().catch((error) => setMessage("historyMessage", error.message, true));
   if (tabId === "credit") loadCreditBoard().catch((error) => setMessage("creditMessage", error.message, true));
 
@@ -1245,16 +1304,10 @@ async function loadAdminDashboard(boot) {
   renderSessionSelect(data.sessions || []);
   state.voteSessions = data.voteSessions || [];
   renderAdminVoteList(state.voteSessions);
+  renderClaims(data.claims);
   activateAdminTab(state.activeAdminTab || "court");
 
-  const selectedSessionId = $("matchSessionSelect")?.value || "";
-  const selectedSession = state.sessions.find((item) => item.sessionId === selectedSessionId);
-  if (selectedSession?.date) {
-    const plan = await loadMatchesForDate(selectedSession.date);
-    renderMatchTables(groupMatchesToRounds(plan.matches, plan.waitingByRound));
-  } else {
-    renderMatchTables([]);
-  }
+  await showSelectedMatches();
   const dateInput = $("preDateInput");
   if (dateInput && !dateInput.value) dateInput.value = new Date().toISOString().slice(0, 10);
 }
@@ -1274,6 +1327,7 @@ async function loadUserDashboard(boot) {
   }
   await (ledgerReady || loadUserBasicLedger(data.auth?.memberName || ""));
   if (state.activeUserTab !== "notices") loadNotices("userNoticeList", { loading: false }).catch(() => {});
+  loadMyRank().catch(() => {});
   if (data.activeVote) {
     const pollSession = state.voteSessions.find((item) => item.sessionId === data.activeVote.sessionId);
     if (!voteFrozenForUser(pollSession || data.activeVote)) openVoteModal(data.activeVote);
@@ -1285,9 +1339,9 @@ async function loadUserBasicLedger(memberName = "") {
   try {
     const data = await window.BasicLedger.load();
     const name = memberName || data.memberName || state.auth?.memberName || "";
-    const mine = (data.members || []).find((item) => item.name.toLowerCase() === name.toLowerCase());
-    const credit = (data.credits || []).find((item) => item.memberId === mine?.memberId);
-    renderUserDebt(summarizeBasicDebt(data, name), Number(credit?.balance || 0));
+    const mine = (data.members || []).find((item) => item.name.toLowerCase() === name.toLowerCase()) || { name };
+    const credit = (data.credits || []).find((item) => item.memberId === mine.memberId);
+    renderUserDebt(summarizeBasicDebt(data, mine), Number(credit?.balance || 0), data.claim);
   } catch (error) {
     const meta = document.querySelector("#myDebtCard [data-debt-meta]");
     if (meta) meta.textContent = error.message;
@@ -1342,14 +1396,14 @@ function renderPaymentHistory() {
   const person = $("historyMemberSelect").value;
   const entries = state.paymentHistory.filter((item) => !person || historyPersonKey(item) === person);
   $("historyBody").innerHTML = entries.length
-    ? entries
-        .map((item) => {
-          const kind = PAYMENT_KINDS[item.kind];
-          const when = item.at ? new Date(item.at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short" }) : "Không rõ ngày";
-          return `<div><span><b>${escapeHtmlText(item.memberName)}</b> <span class="badge ${kind.badge}">${kind.label}</span><small>${escapeHtmlText(item.content || "Không ghi chú")}</small><small>${escapeHtmlText(when)}</small></span><span class="entry-side"><b>${money(item.amount)}</b>${deleteCreditButton(item)}</span></div>`;
-        })
-        .join("")
+    ? entries.map((item) => paymentRow(item, `<b>${escapeHtmlText(item.memberName)}</b> `, deleteCreditButton(item))).join("")
     : `<div class="empty">Chưa có khoản nào.</div>`;
+}
+
+function paymentRow(item, title = "", action = "") {
+  const kind = PAYMENT_KINDS[item.kind];
+  const when = item.at ? new Date(item.at).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short" }) : "Không rõ ngày";
+  return `<div><span>${title}<span class="badge ${kind.badge}">${kind.label}</span><small>${escapeHtmlText(item.content || "Không ghi chú")}</small><small>${escapeHtmlText(when)}</small></span><span class="entry-side"><b>${money(item.amount)}</b>${action}</span></div>`;
 }
 
 async function loadPaymentHistory() {
@@ -1793,11 +1847,14 @@ function bindVotes() {
           date: $("preDateInput").value,
           time: $("preTimeInput").value,
           location: $("preLocationInput").value.trim(),
-          note: $("preNoteInput").value.trim()
+          note: $("preNoteInput").value.trim(),
+          voteDeadline: $("preDeadlineInput").value,
+          maxPlayers: $("preMaxInput").value
         })
       });
       const pushFailed = Boolean(data.push && (!data.push.configured || (!data.push.sent && data.push.failed)));
       toggleModal("createVoteModal", false);
+      $("preDeadlineInput").value = "";
       setMessage("preSessionMessage", data.message || "Đã tạo buổi vote thành công.", pushFailed);
       showToast("Đã tạo buổi vote");
       await loadAdminDashboard();
@@ -1843,8 +1900,23 @@ function bindVotes() {
       openGuestModal(sessionId);
       return;
     }
+    if (action === "edit-limits") {
+      openLimitsModal(session);
+      return;
+    }
+    if (action === "remind-vote") {
+      button.disabled = true;
+      try {
+        const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/remind`, { method: "POST" });
+        showToast(data.message);
+      } catch (error) {
+        setMessage("voteListMessage", error.message, true);
+      }
+      button.disabled = false;
+      return;
+    }
     if (action === "toggle-member" || action === "toggle-guest") {
-      const status = button.dataset.status === "yes" ? "no" : "yes";
+      const status = ["yes", "waiting"].includes(button.dataset.status) ? "no" : "yes";
       button.disabled = true;
       try {
         if (action === "toggle-member") {
@@ -1877,7 +1949,7 @@ function bindVotes() {
         date: session.date,
         court: session.location,
         memberIds: yes.filter((member) => !isGuest(member)).map((member) => member.memberId),
-        guestNames: yes.filter(isGuest).map((member) => member.name),
+        guests: yes.filter(isGuest),
         voteSessionId: session.sessionId,
         label: `${dateBits(session.date).short} ${session.time || ""}`.trim()
       });
@@ -1912,10 +1984,27 @@ function bindVotes() {
       openUserSessionDetail(sessionId);
       return;
     }
+    if (action === "add-guest" && sessionId) {
+      openGuestModal(sessionId);
+      return;
+    }
+    if (action === "remove-guest" && sessionId) {
+      if (!window.confirm(`Bỏ khách ${button.dataset.name} khỏi buổi này?`)) return;
+      button.disabled = true;
+      try {
+        const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/guests/${encodeURIComponent(button.dataset.guest)}`, { method: "DELETE" });
+        showToast(data.message);
+        await loadUserDashboard();
+      } catch (error) {
+        button.disabled = false;
+        setMessage("userVoteMessage", error.message, true);
+      }
+      return;
+    }
     if (action === "user-respond" && sessionId) {
       const sess = state.voteSessions.find((item) => item.sessionId === sessionId);
       if (voteFrozenForUser(sess)) {
-        showToast("Vote đã khóa. Liên hệ admin nếu cần đổi lựa chọn.");
+        showToast(frozenText(sess));
         return;
       }
       button.disabled = true;
@@ -1946,7 +2035,7 @@ function bindMatches() {
         method: "POST",
         body: JSON.stringify({ roundCount })
       });
-      renderMatchTables(data.rounds || []);
+      await showSelectedMatches();
       setMessage("matchMessage", `Đã generate xếp trận cho ngày ${data.matchDate}.`);
     } catch (error) {
       renderMatchTables([]);
@@ -1956,14 +2045,7 @@ function bindMatches() {
 
   $("matchSessionSelect").addEventListener("change", async () => {
     try {
-      const sessionId = $("matchSessionSelect").value;
-      const selectedSession = state.sessions.find((item) => item.sessionId === sessionId);
-      if (!selectedSession?.date) {
-        renderMatchTables([]);
-        return;
-      }
-      const plan = await loadMatchesForDate(selectedSession.date);
-      renderMatchTables(groupMatchesToRounds(plan.matches, plan.waitingByRound));
+      await showSelectedMatches();
     } catch (error) {
       renderMatchTables([]);
       setMessage("matchMessage", error.message, true);
@@ -2035,6 +2117,7 @@ function bindEvents() {
   bindVotes();
   bindMatches();
   bindUserModals();
+  bindClub();
 }
 
 async function init() {
@@ -2043,6 +2126,7 @@ async function init() {
   bindEvents();
   window.BasicLedger.onChange(async (change) => {
     if (state.auth?.role !== "admin") return;
+    if (change.type === "loaded") return renderClaims(change.claims);
     if (change.message) showToast(change.message);
     if (change.type !== "saved") return;
     activateAdminTab("ledger");

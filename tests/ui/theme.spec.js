@@ -67,6 +67,7 @@ async function app(page, { season, mode, role = "user", blockedStorage = false, 
         data = { role, memberName: "Linh", members, credits: [], sessions: [{ sessionId: "ledger-demo", date: "2026-11-01", court: "Sân cầu lông Demo", courtFee: 240000, shuttleFee: 0, extraFee: 0, shares: [{ shareId: "share-demo", memberId: "demo-linh", memberName: "Linh", shareAmount: 120000, paid: !debt }] }] }; break;
       case "/api/notices": data = { notices: [{ id: "notice-demo", noticeId: "notice-demo", content: "Hẹn cả nhóm ra sân cuối tuần!", createdAt: "2026-11-05T10:00:00Z" }] }; break;
       case "/api/push/config": data = {}; break;
+      case "/api/rankings": data = { rankings: [] }; break;
       case "/api/tournament/bootstrap":
         data = { auth: { role, memberName: "Linh" }, role, memberName: "Linh", players: [], events: [], pairs: [], matches: [], standings: [], settings: {}, tournaments: [] }; break;
       case "/api/sessions/vote-demo/respond": picked = JSON.parse(route.request().postData()).status; data = {}; break;
