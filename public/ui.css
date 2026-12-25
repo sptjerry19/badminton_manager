@@ -3219,3 +3219,85 @@ span.member-chip {
 .debt-row > .badge {
   justify-self: start;
 }
+
+/* ---------- Chuyển khoản, hàng chờ, kết quả trận, BXH ---------- */
+[data-claim-count] {
+  margin-left: 6px;
+}
+
+.claim-card {
+  margin-bottom: 16px;
+}
+
+.claim-card .simple-rows > div {
+  flex-wrap: wrap;
+}
+
+.member-chip.is-waiting {
+  border-color: var(--yellow);
+}
+
+.guest-bar {
+  margin-top: 12px;
+}
+
+.team-box.is-winner {
+  outline: 2px solid var(--accent-600);
+}
+
+.match-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.match-result small {
+  color: var(--muted);
+}
+
+.match-score {
+  display: flex;
+  gap: 4px;
+}
+
+.match-score input {
+  width: 44px;
+  min-height: 34px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: center;
+}
+
+.ranking-card {
+  margin-bottom: 14px;
+}
+
+.rank-person {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rank-place {
+  min-width: 22px;
+  text-align: center;
+}
+
+.simple-rows > div.is-me {
+  background: var(--accent-50);
+}
+
+.activity-kpis {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.activity-history .entry-side b:only-child {
+  margin-right: 0;
+}

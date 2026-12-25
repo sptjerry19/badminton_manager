@@ -180,10 +180,10 @@
             </div>
             <div id="attendancePanel" role="tabpanel" aria-labelledby="attendanceTabBtn">
               <button type="button" class="rank-mini" data-go-user-tab="ranking">
-                <span class="rank-number">#?</span>
+                <span class="rank-number" id="myRankNumber">#–</span>
                 <span>
-                  <small>Bảng xếp hạng thành viên</small>
-                  <b>Sắp ra mắt <em>· tính điểm theo trận</em></b>
+                  <small>Bảng xếp hạng tháng này</small>
+                  <b id="myRankText">Chưa có kết quả trận</b>
                 </span>
                 <i data-icon="chevron"></i>
               </button>
@@ -195,18 +195,7 @@
           </div>
 
           <div id="userRankingTabContent" class="screen-content" hidden>
-            <div class="filter-chips" aria-disabled="true">
-              <button type="button" class="active">Tháng này</button>
-              <button type="button">Quý</button>
-              <button type="button">Năm</button>
-              <button type="button">Tất cả</button>
-            </div>
-            <div class="coming-soon">
-              <span class="coming-icon"><i data-icon="trophy"></i></span>
-              <span class="badge badge-yellow">ĐANG PHÁT TRIỂN</span>
-              <h3>Bảng xếp hạng thành viên</h3>
-              <p>Điểm sẽ được cộng/trừ sau mỗi trận có kết quả. Khi admin bắt đầu nhập kết quả trận, bảng xếp hạng sẽ hiện ở đây.</p>
-            </div>
+            <div data-ranking></div>
             <div class="rule-card">
               <div>
                 <i data-icon="sparkle"></i>
@@ -259,7 +248,7 @@
           <nav aria-label="Mục quản trị">
             <button type="button" data-admin-tab="court"><i data-icon="calendar"></i>Điểm danh</button>
             <button type="button" data-admin-tab="expenses"><i data-icon="wallet"></i>Tính tiền</button>
-            <button type="button" data-admin-tab="ledger"><i data-icon="chart"></i>Sổ nợ</button>
+            <button type="button" data-admin-tab="ledger"><i data-icon="chart"></i>Sổ nợ<span class="badge badge-red" data-claim-count hidden></span></button>
             <button type="button" data-admin-tab="credit"><i data-icon="wallet"></i>Tiền thừa / Ghi nợ</button>
             <button type="button" data-admin-tab="history"><i data-icon="clock"></i>Lịch sử thanh toán</button>
             <button type="button" data-admin-tab="ranking"><i data-icon="trophy"></i>BXH</button>
@@ -292,7 +281,7 @@
         <div class="admin-tabs" aria-label="Mục quản trị">
           <button type="button" data-admin-tab="court">Điểm danh</button>
           <button type="button" data-admin-tab="expenses">Tính tiền</button>
-          <button type="button" data-admin-tab="ledger">Sổ nợ</button>
+          <button type="button" data-admin-tab="ledger">Sổ nợ<span class="badge badge-red" data-claim-count hidden></span></button>
           <button type="button" data-admin-tab="credit">Tiền thừa / Ghi nợ</button>
           <button type="button" data-admin-tab="history">Lịch sử thanh toán</button>
           <button type="button" data-admin-tab="ranking">BXH</button>
@@ -314,6 +303,9 @@
                 <div class="heading-actions">
                   <button id="resendSessionPushBtn" type="button" class="btn btn-secondary">
                     <i data-icon="bell"></i><span>Gửi lại thông báo</span>
+                  </button>
+                  <button id="openScheduleBtn" type="button" class="btn btn-secondary">
+                    <i data-icon="calendar"></i><span>Lịch cố định</span>
                   </button>
                   <button id="openCreateVoteBtn" type="button" class="btn btn-primary">
                     <i data-icon="plus"></i><span>Tạo vote mới</span>
@@ -377,6 +369,10 @@
 
           <!-- Sổ nợ -->
           <div id="ledgerTabContent" hidden>
+            <section id="claimCard" class="list-card claim-card" hidden>
+              <div class="card-head"><div><h3>Chờ xác nhận chuyển khoản</h3><p>Kiểm tra tài khoản ngân hàng rồi bấm "Đã nhận". Chỉ các khoản có lúc báo được tất toán.</p></div></div>
+              <div id="claimList" class="simple-rows"></div>
+            </section>
             <div id="adminLedgerMount" class="basic-embed"></div>
           </div>
 
@@ -455,17 +451,12 @@
                 <p>Điểm cộng/trừ theo kết quả từng trận đánh đôi.</p>
               </div>
             </div>
-            <div class="coming-soon">
-              <span class="coming-icon"><i data-icon="trophy"></i></span>
-              <span class="badge badge-yellow">ĐANG PHÁT TRIỂN</span>
-              <h3>Chưa có dữ liệu kết quả trận</h3>
-              <p>Cần bổ sung chức năng nhập kết quả trận ở mục "Xếp trận tự động" trước khi tính được BXH. Xem BACKLOG.md.</p>
-            </div>
+            <div data-ranking></div>
             <div class="rule-card">
               <div>
                 <i data-icon="sparkle"></i>
                 <span>
-                  <b>Cách tính điểm (dự kiến)</b>
+                  <b>Cách tính điểm</b>
                   <small>Thắng đội mạnh hơn +20 · cùng level +10 · yếu hơn +5</small>
                   <small>Thua đội yếu hơn −20 · cùng level −10 · mạnh hơn −5</small>
                 </span>
@@ -659,6 +650,10 @@
             </fieldset>
             <p class="appearance-note">Lựa chọn được lưu trên trình duyệt này.</p>
           </section>
+          <button id="openActivityBtn" type="button" class="menu-row" data-member-only hidden>
+            <i data-icon="chart"></i>
+            <span><b>Hoạt động của tôi</b><small>Số buổi, chi phí từng tháng và lịch sử thanh toán</small></span>
+          </button>
           <button id="logoutBtn" type="button" class="menu-row danger-text">
             <i data-icon="logout"></i>
             <span><b>Đăng xuất</b><small>Trở lại màn hình đăng nhập</small></span>
@@ -684,8 +679,89 @@
           </div>
           <label class="field"><span>Sân / địa điểm</span><input id="preLocationInput" placeholder="VD: Sân Lê Văn Thiêm" /></label>
           <label class="field"><span>Ghi chú</span><input id="preNoteInput" placeholder="Không bắt buộc" /></label>
+          <div class="two-fields">
+            <label class="field"><span>Hạn vote</span><input id="preDeadlineInput" type="datetime-local" /></label>
+            <label class="field"><span>Số người tối đa</span><input id="preMaxInput" type="number" min="2" max="200" inputmode="numeric" placeholder="Không giới hạn" /></label>
+          </div>
           <button type="submit" class="btn btn-primary full-btn"><i data-icon="plus"></i><span>Tạo vote</span></button>
         </form>
+      </div>
+    </div>
+
+    <div id="limitsModal" class="overlay" hidden>
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <div>
+            <span class="eyebrow">BUỔI CHƠI</span>
+            <h2>Hạn vote và số chỗ</h2>
+            <p class="sheet-sub" id="limitsSession"></p>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal aria-label="Đóng"><i data-icon="close"></i></button>
+        </div>
+        <form id="limitsForm" class="sheet-form">
+          <div class="two-fields">
+            <label class="field"><span>Hạn vote</span><input id="limitsDeadlineInput" type="datetime-local" /></label>
+            <label class="field"><span>Số người tối đa</span><input id="limitsMaxInput" type="number" min="2" max="200" inputmode="numeric" placeholder="Không giới hạn" /></label>
+          </div>
+          <p class="hint-line">Để trống là không giới hạn. Khi đủ chỗ, người vote sau vào hàng chờ và tự lên khi có người hủy.</p>
+          <p id="limitsMessage" class="form-note" hidden></p>
+          <button type="submit" class="btn btn-primary full-btn"><i data-icon="check"></i><span>Lưu</span></button>
+        </form>
+      </div>
+    </div>
+
+    <div id="scheduleModal" class="overlay" hidden>
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <div>
+            <span class="eyebrow">LỊCH CHƠI</span>
+            <h2>Lịch cố định hằng tuần</h2>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal aria-label="Đóng"><i data-icon="close"></i></button>
+        </div>
+        <p class="hint-line">App tự tạo buổi vote lúc khoảng 10:00 sáng và gửi thông báo cho mọi người.</p>
+        <div id="scheduleList" class="simple-rows"></div>
+        <form id="scheduleForm" class="sheet-form">
+          <div class="two-fields">
+            <label class="field">
+              <span>Thứ</span>
+              <select id="scheduleWeekdayInput">
+                <option value="1">Thứ Hai</option>
+                <option value="2">Thứ Ba</option>
+                <option value="3">Thứ Tư</option>
+                <option value="4">Thứ Năm</option>
+                <option value="5">Thứ Sáu</option>
+                <option value="6">Thứ Bảy</option>
+                <option value="0">Chủ nhật</option>
+              </select>
+            </label>
+            <label class="field"><span>Giờ</span><input id="scheduleTimeInput" type="time" required /></label>
+          </div>
+          <label class="field"><span>Sân / địa điểm</span><input id="scheduleLocationInput" placeholder="VD: Sân Lê Văn Thiêm" /></label>
+          <div class="two-fields">
+            <label class="field"><span>Tạo trước (ngày)</span><input id="scheduleDaysInput" type="number" min="1" max="6" value="3" inputmode="numeric" required /></label>
+            <label class="field"><span>Hạn vote trước giờ chơi (giờ)</span><input id="scheduleDeadlineInput" type="number" min="1" max="72" inputmode="numeric" placeholder="Không đặt hạn" /></label>
+          </div>
+          <label class="field"><span>Số người tối đa</span><input id="scheduleMaxInput" type="number" min="2" max="200" inputmode="numeric" placeholder="Không giới hạn" /></label>
+          <p id="scheduleMessage" class="form-note" hidden></p>
+          <button type="submit" class="btn btn-primary full-btn"><i data-icon="plus"></i><span>Thêm lịch</span></button>
+        </form>
+      </div>
+    </div>
+
+    <div id="activityModal" class="overlay" hidden>
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <div>
+            <span class="eyebrow">TRANG CÁ NHÂN</span>
+            <h2>Hoạt động của tôi</h2>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal aria-label="Đóng"><i data-icon="close"></i></button>
+        </div>
+        <div id="activityBody"></div>
       </div>
     </div>
 
@@ -711,7 +787,7 @@
               <span>Level</span>
               <select id="guestLevelInput"></select>
             </label>
-            <label class="field">
+            <label class="field" id="guestStatusField">
               <span>Trạng thái</span>
               <select id="guestStatusInput">
                 <option value="yes">Tham gia</option>
@@ -723,6 +799,7 @@
             <i data-icon="sparkle"></i>
             <span><b id="guestHintTitle"></b><small id="guestHintMeta"></small></span>
           </div>
+          <p id="guestCostHint" class="hint-line" hidden>Tiền sân của khách sẽ tính vào công nợ của bạn.</p>
           <p id="guestMessage" class="form-note" hidden></p>
           <button type="submit" class="btn btn-primary full-btn"><span>Thêm vào buổi chơi</span></button>
         </form>
@@ -774,9 +851,13 @@
           <span>Số tiền <b id="qrAmount" class="negative"></b></span>
           <span>Nội dung <b id="qrDebtInfo"></b></span>
         </div>
-        <a id="qrOpenTabLink" target="_blank" rel="noopener noreferrer" class="btn btn-primary full-btn">
-          <span>Mở trong tab mới</span><i data-icon="arrow"></i>
-        </a>
+        <p id="qrMessage" class="form-note" hidden></p>
+        <div class="sheet-actions">
+          <a id="qrOpenTabLink" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">
+            <span>Mở trong tab mới</span><i data-icon="arrow"></i>
+          </a>
+          <button id="claimPaidBtn" type="button" class="btn btn-primary"><i data-icon="check"></i><span>Tôi đã chuyển</span></button>
+        </div>
       </div>
     </div>
 
@@ -880,6 +961,7 @@
     <script src="/tournament-panel.js"></script>
     <script src="/session-filters.js"></script>
     <script src="/ledger.js"></script>
+    <script src="/club.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { matchPoints } = require("./rankings");
 const { AsyncLocalStorage } = require("async_hooks");
 const { Pool } = require("pg");
 const { calculateSession } = require("./calc");
@@ -502,6 +503,61 @@ async function applySchema() {
     ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT '';
   `);
   await query(`
+    ALTER TABLE sessions
+    ADD COLUMN IF NOT EXISTS vote_deadline TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS max_players INTEGER;
+
+    ALTER TABLE session_participants
+    ADD COLUMN IF NOT EXISTS invited_by TEXT NOT NULL DEFAULT '';
+
+    -- guest = khách do member_id dẫn theo; credit_* = phần tiền thừa đã trừ vào khoản này, để hoàn lại được.
+    ALTER TABLE basic_shares
+    ADD COLUMN IF NOT EXISTS guest BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS credit_used INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS credit_id TEXT NOT NULL DEFAULT '';
+
+    -- Một máy có thể vừa nhận tin của thành viên vừa nhận tin của admin.
+    ALTER TABLE push_tokens
+    ADD COLUMN IF NOT EXISTS admin BOOLEAN NOT NULL DEFAULT FALSE;
+
+    CREATE TABLE IF NOT EXISTS payment_claims (
+      claim_id TEXT PRIMARY KEY,
+      member_id TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      share_ids BIGINT[] NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      resolved_at TIMESTAMPTZ
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS payment_claims_one_pending_idx ON payment_claims(member_id) WHERE status = 'pending';
+
+    CREATE TABLE IF NOT EXISTS weekly_schedules (
+      schedule_id TEXT PRIMARY KEY,
+      weekday INTEGER NOT NULL,
+      time TEXT NOT NULL,
+      location TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      days_before INTEGER NOT NULL,
+      deadline_hours INTEGER,
+      max_players INTEGER,
+      last_date TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    -- Trận gắn với buổi thay vì ngày, vì một ngày có thể có hai buổi.
+    ALTER TABLE generated_matches
+    ADD COLUMN IF NOT EXISTS winner TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS score_a INTEGER,
+    ADD COLUMN IF NOT EXISTS score_b INTEGER;
+    ALTER TABLE generated_matches DROP CONSTRAINT IF EXISTS generated_matches_match_date_round_match_no_key;
+    ALTER TABLE generated_match_round_waiting ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE generated_match_round_waiting DROP CONSTRAINT IF EXISTS generated_match_round_waiting_pkey;
+    UPDATE generated_match_round_waiting w SET session_id = m.session_id
+    FROM generated_matches m
+    WHERE w.session_id = '' AND m.match_date = w.match_date AND m.round = w.round;
+  `);
+  await query(`
     CREATE INDEX IF NOT EXISTS notices_created_at_idx ON notices(created_at DESC);
   `);
 
@@ -723,12 +779,21 @@ function normalizeVoteStatus(value) {
 // v= đổi khi ảnh đổi; chỉ tính từ độ dài và đoạn đầu để không phải đọc cả ảnh.
 const SESSION_COLUMNS = `
   s.session_id, s.date, s.time, s.location, s.note, s.fixed_court_cost, s.extra_courts,
-  s.shuttlecock_cost, s.total_cost, s.created_by, s.created_at, s.vote_status, s.vote_locked,
+  s.shuttlecock_cost, s.total_cost, s.created_by, s.created_at, s.vote_status, s.vote_locked, s.vote_deadline, s.max_players,
   CASE WHEN left(s.booking_image_url, 5) = 'data:'
     THEN '/api/sessions/' || s.session_id || '/booking-image?v=' || octet_length(s.booking_image_url)
       || '-' || left(md5(left(s.booking_image_url, 4000)), 8)
     ELSE s.booking_image_url
   END AS booking_image_url`;
+
+// Quá số chỗ thì "yes" thành "waiting", ai trả lời trước được trước. Tính lúc đọc nên có người
+// hủy hoặc admin tăng số chỗ là người kế tiếp tự lên.
+const PARTICIPANT_STATUS = `
+  CASE WHEN LOWER(sp.status) = 'yes' AND s.max_players > 0 AND ROW_NUMBER() OVER (
+      PARTITION BY sp.session_id, LOWER(sp.status) ORDER BY sp.responded_at NULLS LAST, sp.id
+    ) > s.max_players
+    THEN 'waiting' ELSE LOWER(sp.status)
+  END AS status`;
 
 async function getBookingImage(sessionId) {
   const result = await query(
@@ -761,6 +826,8 @@ function mapSessionRow(row, extras = {}) {
     voteStatus: normalizeVoteStatus(row.vote_status),
     bookingImageUrl: row.booking_image_url || "",
     voteLocked: Boolean(row.vote_locked),
+    voteDeadline: row.vote_deadline ? new Date(row.vote_deadline).toISOString() : "",
+    maxPlayers: row.max_players || null,
     ...extras,
   };
 }
@@ -850,10 +917,13 @@ async function listVoteSessions({
   const sessionIds = sessionsResult.rows.map((row) => row.session_id);
   const participantsResult = await query(
     `
-    SELECT session_id, member_id, member_name, member_name_ci, participant_type, participant_level, status
-    FROM session_participants
-    WHERE session_id = ANY($1::text[])
-    ORDER BY member_name ASC
+    SELECT sp.session_id, sp.member_id, sp.member_name, sp.member_name_ci, sp.participant_type, sp.participant_level,
+           sp.responded_at, sp.invited_by, inviter.name AS inviter_name, ${PARTICIPANT_STATUS}
+    FROM session_participants sp
+    JOIN sessions s ON s.session_id = sp.session_id
+    LEFT JOIN members inviter ON inviter.member_id = sp.invited_by AND sp.invited_by <> ''
+    WHERE sp.session_id = ANY($1::text[])
+    ORDER BY sp.member_name ASC
     `,
     [sessionIds],
   );
@@ -880,14 +950,17 @@ async function listVoteSessions({
   participantsResult.rows.forEach((row) => {
     const sid = row.session_id;
     if (!statsBySession[sid])
-      statsBySession[sid] = { yes: 0, no: 0, pending: 0 };
+      statsBySession[sid] = { yes: 0, no: 0, pending: 0, waiting: 0 };
     const status = String(row.status || "pending").toLowerCase();
     if (!membersBySession[sid]) membersBySession[sid] = [];
     membersBySession[sid].push({
       memberId: row.member_id || "",
       name: row.member_name,
-      status: ["yes", "no"].includes(status) ? status : "pending",
+      status: ["yes", "no", "waiting"].includes(status) ? status : "pending",
       guest: row.participant_type === "GL",
+      respondedAt: row.responded_at ? new Date(row.responded_at).toISOString() : "",
+      invitedBy: row.invited_by || "",
+      inviterName: row.inviter_name || "",
       level:
         row.participant_level === null || row.participant_level === undefined
           ? null
@@ -906,8 +979,8 @@ async function listVoteSessions({
             ? null
             : normalizeLevel(row.participant_level),
       });
-    } else if (status === "no") {
-      statsBySession[sid].no += 1;
+    } else if (status === "no" || status === "waiting") {
+      statsBySession[sid][status] += 1;
     } else {
       statsBySession[sid].pending += 1;
     }
@@ -934,9 +1007,64 @@ function assertSessionAcceptsVotes(session) {
 }
 
 function assertUserVoteNotLocked(session, isAdmin = false) {
-  if (!session?.voteLocked) return;
   if (isAdmin) return;
-  throw new Error("Vote đã khóa. Liên hệ admin nếu cần đổi lựa chọn.");
+  if (session?.voteLocked) throw new Error("Vote đã khóa. Liên hệ admin nếu cần đổi lựa chọn.");
+  if (session?.voteDeadline && new Date(session.voteDeadline) <= new Date())
+    throw new Error("Đã hết hạn vote. Liên hệ admin nếu cần đổi lựa chọn.");
+}
+
+// Giờ nhập từ form là giờ Việt Nam, không kèm múi giờ.
+function vietnamTime(date, time) {
+  return new Date(`${date}T${String(time || "").slice(0, 5)}:00+07:00`);
+}
+
+function parseVoteDeadline(value, date, time) {
+  if (!value) return null;
+  const [day, clock] = String(value).split("T");
+  const deadline = /Z$/.test(value) ? new Date(value) : vietnamTime(day, clock);
+  if (Number.isNaN(deadline.getTime())) throw new Error("Hạn vote không hợp lệ.");
+  if (deadline > vietnamTime(date, time)) throw new Error("Hạn vote phải trước giờ chơi.");
+  return deadline.toISOString();
+}
+
+function parseMaxPlayers(value) {
+  if (value === null || value === undefined || value === "" || Number(value) === 0) return null;
+  const max = Number(value);
+  if (!Number.isInteger(max) || max < 2 || max > 200) throw new Error("Số người tối đa phải từ 2 đến 200.");
+  return max;
+}
+
+// Chạy fn khi đang giữ khóa buổi chơi, trả thêm promoted = người vừa từ hàng chờ lên có chỗ.
+async function withSeatChange(sessionId, fn) {
+  return withTransaction(async () => {
+    const locked = await query(
+      `SELECT max_players FROM sessions WHERE session_id = $1 FOR UPDATE`,
+      [sessionId],
+    );
+    const waiting = locked.rows[0]?.max_players
+      ? (await getSessionParticipants(sessionId)).filter((item) => item.status === "waiting")
+      : [];
+    const result = await fn();
+    if (!waiting.length) return { ...result, promoted: [] };
+    const names = new Set(waiting.map((item) => item.memberName));
+    const promoted = (await getSessionParticipants(sessionId)).filter(
+      (item) => item.status === "yes" && names.has(item.memberName),
+    );
+    return { ...result, promoted };
+  });
+}
+
+async function updateSessionLimits(sessionId, { voteDeadline, maxPlayers }) {
+  return withSeatChange(sessionId, async () => {
+    const session = await getSessionById(sessionId);
+    assertSessionAcceptsVotes(session);
+    await query(`UPDATE sessions SET vote_deadline = $2, max_players = $3 WHERE session_id = $1`, [
+      sessionId,
+      parseVoteDeadline(voteDeadline, session.date, session.time),
+      parseMaxPlayers(maxPlayers),
+    ]);
+    return { session: await getSessionById(sessionId) };
+  });
 }
 
 async function cancelVoteSession(sessionId) {
@@ -999,10 +1127,12 @@ async function bookVoteSession(sessionId, bookingImageUrl) {
 async function getSessionParticipants(sessionId) {
   const result = await query(
     `
-    SELECT session_id, member_id, member_name, participant_type, participant_level, status, responded_at
-    FROM session_participants
-    WHERE session_id = $1
-    ORDER BY member_name ASC
+    SELECT sp.session_id, sp.member_id, sp.member_name, sp.participant_type, sp.participant_level, sp.responded_at,
+           sp.invited_by, ${PARTICIPANT_STATUS}
+    FROM session_participants sp
+    JOIN sessions s ON s.session_id = sp.session_id
+    WHERE sp.session_id = $1
+    ORDER BY sp.member_name ASC
     `,
     [sessionId],
   );
@@ -1016,6 +1146,7 @@ async function getSessionParticipants(sessionId) {
         ? normalizeLevel(row.participant_level)
         : null,
     status: safeLower(row.status || "pending"),
+    invitedBy: row.invited_by || "",
     respondedAt: row.responded_at
       ? new Date(row.responded_at).toISOString()
       : "",
@@ -1059,6 +1190,7 @@ async function getActivePollForMember(memberName) {
     WHERE (s.date || 'T' || COALESCE(s.time, '00:00')) >= $1
       AND COALESCE(s.vote_status, 'open') <> 'cancelled'
       AND COALESCE(s.vote_locked, FALSE) = FALSE
+      AND (s.vote_deadline IS NULL OR s.vote_deadline > NOW())
       AND (pa.answer IS NULL OR BTRIM(pa.answer) = '')
     ORDER BY s.date ASC, s.time ASC
     LIMIT 1
@@ -1111,6 +1243,7 @@ async function getUpcomingSessionForMember(memberName) {
     WHERE (s.date || 'T' || COALESCE(s.time, '00:00')) >= $1
       AND COALESCE(s.vote_status, 'open') <> 'cancelled'
       AND COALESCE(s.vote_locked, FALSE) = FALSE
+      AND (s.vote_deadline IS NULL OR s.vote_deadline > NOW())
     ORDER BY
       CASE WHEN sp.status = 'pending' THEN 0 ELSE 1 END,
       s.date ASC,
@@ -1140,6 +1273,8 @@ async function getUpcomingSessionForMember(memberName) {
     voteStatus: normalizeVoteStatus(row.vote_status),
     bookingImageUrl: row.booking_image_url || "",
     voteLocked: Boolean(row.vote_locked),
+    voteDeadline: row.vote_deadline ? new Date(row.vote_deadline).toISOString() : "",
+    maxPlayers: row.max_players || null,
     myStatus: row.my_status || "pending",
     poll: poll
       ? {
@@ -1161,15 +1296,17 @@ async function createSession(payload, createdBy = "admin") {
   const location = String(payload.location || "").trim();
   const note = String(payload.note || "").trim();
   const pollQuestion = String(payload.pollQuestion || "").trim();
+  const voteDeadline = parseVoteDeadline(payload.voteDeadline, date, time);
+  const maxPlayers = parseMaxPlayers(payload.maxPlayers);
 
   await query(
     `
     INSERT INTO sessions(
-      session_id, date, time, location, note, fixed_court_cost, extra_courts, shuttlecock_cost, total_cost, created_by, created_at, vote_status, booking_image_url, vote_locked
+      session_id, date, time, location, note, fixed_court_cost, extra_courts, shuttlecock_cost, total_cost, created_by, created_at, vote_status, booking_image_url, vote_locked, vote_deadline, max_players
     )
-    VALUES ($1,$2,$3,$4,$5,0,0,0,0,$6,$7,'open','',FALSE)
+    VALUES ($1,$2,$3,$4,$5,0,0,0,0,$6,$7,'open','',FALSE,$8,$9)
     `,
-    [sessionId, date, time, location, note, createdBy, ts],
+    [sessionId, date, time, location, note, createdBy, ts, voteDeadline, maxPlayers],
   );
 
   const members = await getActiveFixedMembers();
@@ -1311,20 +1448,25 @@ async function settleSessionTx({
   return calcResult;
 }
 
-async function upsertMemberContact(memberName, phoneNumber) {
-  const phone = normalizePhone(phoneNumber);
-  if (!phone) throw new Error("Số điện thoại không được để trống.");
+// Sheets có thể làm rơi số 0 đầu, nên chỉ so phần sau 0 hoặc 84.
+function phoneKey(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+  return digits.length >= 11 && digits.startsWith("84") ? digits.slice(2) : digits.replace(/^0+/, "");
+}
+
+async function verifyMemberLogin(memberName, phoneNumber) {
+  const name = String(memberName || "").trim();
+  if (!name || !phoneKey(phoneNumber)) throw new Error("Bạn cần chọn thành viên và nhập số điện thoại.");
   const result = await query(
-    `
-    UPDATE members
-    SET phone_number = $2, updated_at = NOW()
-    WHERE LOWER(name) = LOWER($1)
-    RETURNING *
-    `,
-    [memberName, phone],
+    `SELECT * FROM members WHERE LOWER(name) = LOWER($1) AND active = TRUE`,
+    [name],
   );
   const row = result.rows[0];
-  if (!row) throw new Error("Không tìm thấy thành viên.");
+  if (!row) throw new Error("Thành viên không tồn tại hoặc đã bị khóa.");
+  if (!phoneKey(row.phone_number))
+    throw new Error("Tài khoản này chưa có số điện thoại. Nhờ admin thêm số để đăng nhập.");
+  if (phoneKey(row.phone_number) !== phoneKey(phoneNumber))
+    throw new Error("Số điện thoại không khớp. Nhờ admin kiểm tra nếu bạn đã đổi số.");
   return mapMember(row);
 }
 
@@ -1343,6 +1485,12 @@ async function updateMemberLevel(memberName, level) {
   return mapMember(row);
 }
 
+// Đăng nhập và mọi chỗ tra cứu đều không phân biệt hoa thường, nên tên cũng phải khác nhau theo cách đó.
+async function assertNameFree(name, memberId = "") {
+  const clash = (await getMembers()).some((item) => item.memberId !== memberId && safeLower(item.name) === safeLower(name));
+  if (clash) throw new Error(`"${name}" đã có trong danh sách thành viên.`);
+}
+
 async function createMember({
   name,
   type,
@@ -1354,6 +1502,7 @@ async function createMember({
 }) {
   const safeName = String(name || "").trim();
   if (!safeName) throw new Error("Tên thành viên không được để trống.");
+  await assertNameFree(safeName);
   const memberType = normalizeMemberType(type);
   const memberGender = normalizeGender(gender);
   const safeBirthday = normalizeBirthday(birthday);
@@ -1424,6 +1573,9 @@ async function deleteMember(memberId) {
     await client.query(`DELETE FROM push_tokens WHERE member_id = $1`, [
       safeMemberId,
     ]);
+    await client.query(`DELETE FROM payment_claims WHERE member_id = $1`, [
+      safeMemberId,
+    ]);
     await client.query(`DELETE FROM push_mutes WHERE member_id = $1`, [
       safeMemberId,
     ]);
@@ -1462,6 +1614,7 @@ async function updateMemberProfile(memberId, payload) {
   const oldName = String(existing.name || "").trim();
   const newName = String(payload?.name || oldName).trim();
   if (!newName) throw new Error("Tên thành viên không được để trống.");
+  if (safeLower(newName) !== safeLower(oldName)) await assertNameFree(newName, safeMemberId);
 
   const nextType = normalizeMemberType(payload?.type || existing.type || "GL");
   const nextGender = normalizeGender(payload?.gender ?? existing.gender ?? "");
@@ -1847,7 +2000,15 @@ async function getBirthdayEventAdminView(eventId) {
   };
 }
 
-async function respondToSession({
+// Bấm lại cùng lựa chọn thì giữ giờ trả lời cũ, không mất chỗ.
+const KEEP_TURN = `responded_at = CASE WHEN session_participants.status = EXCLUDED.status
+  THEN COALESCE(session_participants.responded_at, EXCLUDED.responded_at) ELSE EXCLUDED.responded_at END`;
+
+async function respondToSession(input) {
+  return withSeatChange(String(input.sessionId || "").trim(), () => respondToSessionTx(input));
+}
+
+async function respondToSessionTx({
   sessionId,
   memberName,
   status,
@@ -1875,7 +2036,7 @@ async function respondToSession({
     INSERT INTO session_participants(session_id, member_id, member_name, member_name_ci, participant_type, participant_level, status, responded_at)
     VALUES ($1,$2,$3,$4,'Cố định',$5,$6,$7)
     ON CONFLICT(session_id, member_name_ci) DO UPDATE
-    SET status = EXCLUDED.status, responded_at = EXCLUDED.responded_at, member_id = EXCLUDED.member_id, participant_type = 'Cố định', participant_level = EXCLUDED.participant_level
+    SET status = EXCLUDED.status, ${KEEP_TURN}, invited_by = '', member_id = EXCLUDED.member_id, participant_type = 'Cố định', participant_level = EXCLUDED.participant_level
     `,
     [
       sessionId,
@@ -1912,10 +2073,28 @@ async function respondToSession({
     }
   }
 
+  // Người dẫn không đi thì khách của họ cũng không đi.
+  const guestsOut =
+    safeStatus === "no"
+      ? (
+          await query(
+            `UPDATE session_participants SET status = 'no', responded_at = $3 WHERE session_id = $1 AND invited_by = $2 AND status = 'yes'`,
+            [sessionId, member.member_id, ts],
+          )
+        ).rowCount
+      : 0;
+  const queue = session.maxPlayers
+    ? (await getSessionParticipants(sessionId))
+        .filter((item) => item.status === "waiting")
+        .sort((x, y) => x.respondedAt.localeCompare(y.respondedAt))
+    : [];
+  const position = queue.findIndex((item) => item.memberId === member.member_id) + 1;
   return {
     sessionId,
     memberName: member.name,
-    status: safeStatus,
+    status: position ? "waiting" : safeStatus,
+    position,
+    guestsOut,
   };
 }
 
@@ -1966,43 +2145,62 @@ async function answerPoll({ sessionId, memberName, answer, isAdmin = false }) {
   };
 }
 
-async function addGuestToSession({
+// Admin thêm được mọi khách; thành viên chỉ thêm và sửa khách do mình dẫn.
+async function addGuestToSession(input) {
+  return withSeatChange(String(input.sessionId || "").trim(), () => addGuestToSessionTx(input));
+}
+
+async function addGuestToSessionTx({
   sessionId,
   guestName,
   level = 5,
   status = "yes",
   isAdmin = false,
+  inviterName = "",
 }) {
   const session = await getSessionById(sessionId);
   assertSessionAcceptsVotes(session);
   assertUserVoteNotLocked(session, isAdmin);
-  const name = String(guestName || "").trim();
+  const name = String(guestName || "").trim().replace(/\s+/g, " ");
   if (!name) throw new Error("Tên GL không được để trống.");
+  if (name.length > 60) throw new Error("Tên người giao lưu quá dài.");
   const safeStatus = safeLower(status || "yes");
   if (!["yes", "no", "pending"].includes(safeStatus)) {
     throw new Error("Status của GL phải là yes/no/pending.");
   }
-  const guestId = `g_${sessionId}_${crypto.randomUUID().slice(0, 8)}`;
+
+  const participants = await query(`SELECT * FROM session_participants WHERE session_id = $1`, [sessionId]);
+  const existing = participants.rows.find((row) => row.member_name_ci === safeLower(name));
+  const isGuest = existing?.participant_type === "GL" || existing?.member_id.startsWith("g_");
+  const clash = existing
+    ? !isGuest
+    : (await query(`SELECT 1 FROM members WHERE LOWER(name) = LOWER($1) AND active = TRUE`, [name])).rows.length > 0;
+  if (clash) throw new Error(`"${name}" là thành viên trong nhóm, không thêm làm khách được.`);
+
+  let invitedBy = existing?.invited_by || "";
+  if (!isAdmin) {
+    const me = participants.rows.find(
+      (row) => row.participant_type !== "GL" && row.member_name_ci === safeLower(inviterName),
+    );
+    if (me?.status !== "yes") throw new Error("Bạn cần chọn Có tham gia trước khi dẫn khách.");
+    if (existing && existing.invited_by !== me.member_id)
+      throw new Error(`"${name}" đã có trong danh sách của buổi này.`);
+    invitedBy = me.member_id;
+  }
+
+  const guestId = existing?.member_id || `g_${sessionId}_${crypto.randomUUID().slice(0, 8)}`;
   await query(
     `
-    INSERT INTO session_participants(session_id, member_id, member_name, member_name_ci, participant_type, participant_level, status, responded_at)
-    VALUES ($1,$2,$3,$4,'GL',$5,$6,$7)
+    INSERT INTO session_participants(session_id, member_id, member_name, member_name_ci, participant_type, participant_level, status, responded_at, invited_by)
+    VALUES ($1,$2,$3,$4,'GL',$5,$6,$7,$8)
     ON CONFLICT(session_id, member_name_ci) DO UPDATE
     SET participant_type = 'GL',
         participant_level = EXCLUDED.participant_level,
         status = EXCLUDED.status,
-        responded_at = EXCLUDED.responded_at,
-        member_id = EXCLUDED.member_id
+        ${KEEP_TURN},
+        invited_by = EXCLUDED.invited_by
     `,
-    [
-      sessionId,
-      guestId,
-      name,
-      safeLower(name),
-      normalizeLevel(level),
-      safeStatus,
-      nowIso(),
-    ],
+    [sessionId, guestId, name, safeLower(name), normalizeLevel(level), safeStatus, nowIso(), invitedBy],
   );
   return {
     sessionId,
@@ -2011,6 +2209,25 @@ async function addGuestToSession({
     status: safeStatus,
     level: normalizeLevel(level),
   };
+}
+
+async function removeGuestFromSession({ sessionId, guestId, isAdmin = false, inviterName = "" }) {
+  return withSeatChange(sessionId, async () => {
+    const session = await getSessionById(sessionId);
+    assertSessionAcceptsVotes(session);
+    assertUserVoteNotLocked(session, isAdmin);
+    const result = await query(
+      `
+      DELETE FROM session_participants
+      WHERE session_id = $1 AND member_id = $2 AND member_id LIKE 'g\\_%'
+        AND ($3 OR invited_by IN (SELECT member_id FROM members WHERE LOWER(name) = LOWER($4)))
+      RETURNING member_name
+      `,
+      [sessionId, guestId, isAdmin, inviterName],
+    );
+    if (!result.rows[0]) throw new Error("Không tìm thấy khách của bạn trong buổi này.");
+    return { guestName: result.rows[0].member_name };
+  });
 }
 
 async function addPayment(input) {
@@ -2389,62 +2606,67 @@ async function recordMatchPairs(sessionId, rounds, buildPairKey) {
   }
 }
 
-async function replaceGeneratedMatchesForDate(sessionId, matchDate, rounds) {
-  const date = String(matchDate || "").trim();
-  if (!date) throw new Error("Thiếu matchDate để lưu lịch trận.");
-
-  await query(`DELETE FROM generated_matches WHERE match_date = $1`, [date]);
-  await query(`DELETE FROM generated_match_round_waiting WHERE match_date = $1`, [date]);
-  let inserted = 0;
-  for (const roundItem of rounds || []) {
-    const roundNo = Number(roundItem.round || 1);
-    const waitingNames = Array.isArray(roundItem.waiting) ? roundItem.waiting : [];
+// Trận đã có kết quả được giữ lại, vòng mới xếp nối tiếp phía sau.
+async function replaceGeneratedMatches(sessionId, matchDate, rounds) {
+  return withTransaction(async () => {
+    await query(`SELECT 1 FROM sessions WHERE session_id = $1 FOR UPDATE`, [sessionId]);
+    await query(`DELETE FROM generated_matches WHERE session_id = $1 AND winner = ''`, [sessionId]);
     await query(
-      `
-      INSERT INTO generated_match_round_waiting(match_date, round, waiting_json, updated_at)
-      VALUES ($1, $2, $3::jsonb, $4)
-      `,
-      [date, roundNo, JSON.stringify(waitingNames), nowIso()],
+      `DELETE FROM generated_match_round_waiting WHERE session_id = $1 AND round NOT IN (SELECT round FROM generated_matches WHERE session_id = $1)`,
+      [sessionId],
     );
-    const matches = Array.isArray(roundItem.matches) ? roundItem.matches : [];
-    for (let i = 0; i < matches.length; i += 1) {
-      const match = matches[i];
+    const kept = await query(
+      `SELECT COALESCE(MAX(round), 0)::int AS round FROM generated_matches WHERE session_id = $1`,
+      [sessionId],
+    );
+    for (const roundItem of rounds) {
+      const round = kept.rows[0].round + roundItem.round;
       await query(
-        `
-        INSERT INTO generated_matches(
-          match_date, session_id, round, match_no, court_no, match_time, team_a_json, team_b_json, level_diff, status, created_at, updated_at
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,'scheduled',$10,$10)
-        ON CONFLICT(match_date, round, match_no) DO UPDATE
-        SET session_id = EXCLUDED.session_id,
-            court_no = EXCLUDED.court_no,
-            match_time = EXCLUDED.match_time,
-            team_a_json = EXCLUDED.team_a_json,
-            team_b_json = EXCLUDED.team_b_json,
-            level_diff = EXCLUDED.level_diff,
-            status = EXCLUDED.status,
-            updated_at = EXCLUDED.updated_at
-        `,
-        [
-          date,
-          sessionId,
-          roundNo,
-          i + 1,
-          i + 1,
-          "",
-          JSON.stringify(match.teamA || []),
-          JSON.stringify(match.teamB || []),
-          Number(match.levelDiff || 0),
-          nowIso(),
-        ],
+        `INSERT INTO generated_match_round_waiting(session_id, match_date, round, waiting_json) VALUES ($1,$2,$3,$4::jsonb)`,
+        [sessionId, matchDate, round, JSON.stringify(roundItem.waiting)],
       );
-      inserted += 1;
+      for (const [index, match] of roundItem.matches.entries()) {
+        await query(
+          `
+          INSERT INTO generated_matches(match_date, session_id, round, match_no, court_no, team_a_json, team_b_json, level_diff)
+          VALUES ($1,$2,$3,$4,$4,$5::jsonb,$6::jsonb,$7)
+          `,
+          [
+            matchDate,
+            sessionId,
+            round,
+            index + 1,
+            JSON.stringify(match.teamA),
+            JSON.stringify(match.teamB),
+            Number(match.levelDiff || 0),
+          ],
+        );
+      }
     }
-  }
-  return { matchDate: date, inserted };
+  });
 }
 
-async function getGeneratedMatchesByDate(matchDate) {
+async function setMatchResult(matchId, { winner, scoreA, scoreB }) {
+  const side = String(winner || "").toUpperCase();
+  if (!["", "A", "B"].includes(side)) throw new Error("Chọn đội thắng.");
+  const blank = (value) => value === null || value === undefined || value === "";
+  let scores = [null, null];
+  if (side && !(blank(scoreA) && blank(scoreB))) {
+    scores = [scoreA, scoreB].map(Number);
+    if (blank(scoreA) || blank(scoreB) || scores.some((value) => !Number.isInteger(value) || value < 0 || value > 99))
+      throw new Error("Tỉ số phải là số từ 0 đến 99 cho cả hai đội.");
+    if (scores[0] === scores[1] || scores[0] > scores[1] !== (side === "A"))
+      throw new Error("Tỉ số không khớp với đội thắng.");
+  }
+  if (!/^\d+$/.test(String(matchId))) throw new Error("Không tìm thấy trận.");
+  const result = await query(
+    `UPDATE generated_matches SET winner = $2, score_a = $3, score_b = $4, updated_at = NOW() WHERE id = $1::bigint RETURNING id`,
+    [matchId, side, ...scores],
+  );
+  if (!result.rows[0]) throw new Error("Không tìm thấy trận.");
+}
+
+async function getGeneratedMatchesByDate(matchDate, sessionId = "") {
   const date = String(matchDate || "").trim();
   if (!date) return { matches: [], waitingByRound: {} };
   const [result, waitingResult] = await Promise.all([
@@ -2452,19 +2674,19 @@ async function getGeneratedMatchesByDate(matchDate) {
       `
       SELECT *
       FROM generated_matches
-      WHERE match_date = $1
+      WHERE match_date = $1 AND ($2 = '' OR session_id = $2)
       ORDER BY round ASC, match_no ASC
       `,
-      [date],
+      [date, sessionId],
     ),
     query(
       `
       SELECT round, waiting_json
       FROM generated_match_round_waiting
-      WHERE match_date = $1
+      WHERE match_date = $1 AND ($2 = '' OR session_id = $2)
       ORDER BY round ASC
       `,
-      [date],
+      [date, sessionId],
     ),
   ]);
   const waitingByRound = {};
@@ -2484,6 +2706,10 @@ async function getGeneratedMatchesByDate(matchDate) {
     teamB: Array.isArray(row.team_b_json) ? row.team_b_json : [],
     levelDiff: Number(row.level_diff || 0),
     status: row.status || "scheduled",
+    winner: row.winner,
+    scoreA: row.score_a,
+    scoreB: row.score_b,
+    points: matchPoints(row),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : "",
   }));
   return { matches, waitingByRound };
@@ -2661,6 +2887,8 @@ async function getSnapshotForSheetSync() {
       voteStatus: normalizeVoteStatus(row.vote_status),
       bookingImageUrl: row.booking_image_url || "",
       voteLocked: Boolean(row.vote_locked),
+      voteDeadline: row.vote_deadline ? new Date(row.vote_deadline).toISOString() : "",
+      maxPlayers: row.max_players || "",
     })),
     participants: participants.rows.map((row) => ({
       sessionId: row.session_id,
@@ -2680,6 +2908,9 @@ async function getSnapshotForSheetSync() {
       respondedAt: row.responded_at
         ? new Date(row.responded_at).toISOString()
         : "",
+      participantType: row.participant_type,
+      participantLevel: row.participant_level ?? "",
+      invitedBy: row.invited_by,
     })),
     polls: polls.rows.map((row) => ({
       pollId: row.poll_id,
@@ -2803,7 +3034,8 @@ async function replaceAllDataFromSnapshot(snapshot) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("DELETE FROM generated_matches");
+    // Kết quả trận không có trong Sheets nên giữ lại cho bảng xếp hạng.
+    await client.query("DELETE FROM generated_matches WHERE winner = ''");
     await client.query("DELETE FROM generated_match_round_waiting");
     await client.query("DELETE FROM birthday_drink_orders");
     await client.query("DELETE FROM birthday_event_drinks");
@@ -2854,8 +3086,8 @@ async function replaceAllDataFromSnapshot(snapshot) {
     for (const row of snapshot.sessions || []) {
       await client.query(
         `
-        INSERT INTO sessions(session_id, date, time, location, note, fixed_court_cost, extra_courts, shuttlecock_cost, total_cost, created_by, created_at, vote_status, booking_image_url, vote_locked)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        INSERT INTO sessions(session_id, date, time, location, note, fixed_court_cost, extra_courts, shuttlecock_cost, total_cost, created_by, created_at, vote_status, booking_image_url, vote_locked, vote_deadline, max_players)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
         `,
         [
           String(row.sessionId || "").trim(),
@@ -2872,6 +3104,8 @@ async function replaceAllDataFromSnapshot(snapshot) {
           normalizeVoteStatus(row.voteStatus || row.vote_status),
           String(row.bookingImageUrl || row.booking_image_url || "").trim(),
           Boolean(row.voteLocked ?? row.vote_locked),
+          row.voteDeadline || null,
+          Number(row.maxPlayers) || null,
         ],
       );
     }
@@ -2880,8 +3114,8 @@ async function replaceAllDataFromSnapshot(snapshot) {
       const memberName = String(row.memberName || "").trim();
       await client.query(
         `
-        INSERT INTO session_participants(session_id, member_id, member_name, member_name_ci, status, responded_at)
-      VALUES ($1,$2,$3,$4,$5,$6)
+        INSERT INTO session_participants(session_id, member_id, member_name, member_name_ci, status, responded_at, participant_type, participant_level, invited_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
         `,
         [
           String(row.sessionId || "").trim(),
@@ -2892,6 +3126,9 @@ async function replaceAllDataFromSnapshot(snapshot) {
             .trim()
             .toLowerCase(),
           row.respondedAt ? String(row.respondedAt) : null,
+          row.participantType || (String(row.memberId || "").startsWith("g_") ? "GL" : "Cố định"),
+          Number(row.participantLevel) || null,
+          String(row.invitedBy || ""),
         ],
       );
     }
@@ -3173,6 +3410,7 @@ function mapBasicShare(row) {
     id: String(row.id),
     memberId: row.member_id || "",
     memberName: row.member_name || "",
+    guest: row.guest || !row.member_id,
     shareAmount: Math.round(toNumber(row.share_amount)),
     paid: Boolean(row.paid),
     paidAt: row.paid_at ? new Date(row.paid_at).toISOString() : "",
@@ -3211,22 +3449,17 @@ async function getBasicLedger() {
   }));
 }
 
-function normalizeGuestNames(guestNames) {
-  const raw = Array.isArray(guestNames) ? guestNames : [];
-  const seen = new Set();
-  const names = [];
-  raw.forEach((item) => {
-    const name = String(item || "")
-      .trim()
-      .replace(/\s+/g, " ");
+// Mỗi khách là tên, hoặc { name, invitedBy } nếu tính tiền cho thành viên dẫn họ.
+function normalizeGuests(guests) {
+  const byName = new Map();
+  (Array.isArray(guests) ? guests : []).forEach((item) => {
+    const name = String(item?.name ?? item ?? "").trim().replace(/\s+/g, " ");
     if (!name) return;
     if (name.length > 60) throw new Error("Tên người giao lưu quá dài.");
-    const key = safeLower(name);
-    if (seen.has(key)) return;
-    seen.add(key);
-    names.push(name);
+    if (!byName.has(safeLower(name)))
+      byName.set(safeLower(name), { name, invitedBy: String(item?.invitedBy || "") });
   });
-  return names;
+  return [...byName.values()];
 }
 
 async function createBasicSession({
@@ -3270,7 +3503,7 @@ async function createBasicSession({
         ),
       ]
     : [];
-  const guestsInput = normalizeGuestNames(guestNames);
+  const guestsInput = normalizeGuests(guestNames);
 
   let members = [];
   if (ids.length) {
@@ -3292,18 +3525,19 @@ async function createBasicSession({
   }
 
   const activeMembers = await query(
-    `SELECT name FROM members WHERE active = TRUE`,
+    `SELECT member_id, name FROM members WHERE active = TRUE`,
   );
   const activeNames = new Set(
     activeMembers.rows.map((row) => safeLower(row.name)),
   );
-  const guests = guestsInput.map((name) => {
+  const activeIds = new Set(activeMembers.rows.map((row) => row.member_id));
+  const guests = guestsInput.map(({ name, invitedBy }) => {
     if (activeNames.has(safeLower(name))) {
       throw new Error(
         `"${name}" đã có trong danh sách thành viên. Hãy chọn người đó thay vì thêm giao lưu.`,
       );
     }
-    return { memberId: "", name };
+    return { memberId: activeIds.has(invitedBy) ? invitedBy : "", name, guest: true };
   });
 
   const people = [...members, ...guests].sort((a, b) =>
@@ -3345,9 +3579,9 @@ async function createBasicSession({
       await client.query(
         `
         INSERT INTO basic_shares(
-          basic_session_id, member_id, member_name, member_name_ci, share_amount, paid
+          basic_session_id, member_id, member_name, member_name_ci, share_amount, paid, guest
         )
-        VALUES ($1,$2,$3,$4,$5,FALSE)
+        VALUES ($1,$2,$3,$4,$5,FALSE,$6)
         `,
         [
           sessionId,
@@ -3355,6 +3589,7 @@ async function createBasicSession({
           member.name,
           safeLower(member.name),
           shares[i],
+          Boolean(member.guest),
         ],
       );
     }
@@ -3371,24 +3606,61 @@ async function createBasicSession({
   return ledger.find((session) => session.id === sessionId) || null;
 }
 
+async function insertCredit(memberId, memberName, amount, note, kind = "") {
+  const creditId = crypto.randomUUID();
+  await query(
+    `INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at, kind) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [creditId, memberId, memberName, amount, note, nowIso(), kind],
+  );
+  return creditId;
+}
+
+// Khóa người liên quan trước rồi mới tới khoản tiền, cùng thứ tự với tất toán để không khóa chéo.
+async function lockShares(where, value) {
+  await query(
+    `SELECT 1 FROM members WHERE member_id IN (SELECT member_id FROM basic_shares WHERE ${where}) ORDER BY member_id FOR UPDATE`,
+    [value],
+  );
+  return (
+    await query(
+      `SELECT * FROM basic_shares WHERE ${where} ORDER BY id FOR UPDATE`,
+      [value],
+    )
+  ).rows;
+}
+
+// Trả lại tiền thừa đã trừ vào các khoản không còn tính là đã trả. Giảm ngay trên dòng đã trừ
+// (hết thì xóa dòng) để sau đó không xóa dòng ấy mà được hoàn thêm lần nữa.
+async function refundCredit(shares) {
+  for (const row of shares.filter((item) => item.credit_used > 0)) {
+    await query(`UPDATE member_credits SET amount = amount + $2 WHERE credit_id = $1`, [row.credit_id, row.credit_used]);
+    await query(`DELETE FROM member_credits WHERE credit_id = $1 AND amount = 0`, [row.credit_id]);
+  }
+}
+
 async function setBasicSharePaid(shareId, paid) {
   if (typeof paid !== "boolean")
     throw new Error("Thiếu trạng thái thanh toán.");
   const id = String(shareId || "").trim();
   if (!/^\d+$/.test(id)) throw new Error("Không tìm thấy phần tiền.");
 
-  const result = await query(
-    `
-    UPDATE basic_shares
-    SET paid = $2,
-        paid_at = CASE WHEN $2 THEN NOW() ELSE NULL END
-    WHERE id = $1::bigint
-    RETURNING *
-    `,
-    [id, paid],
-  );
-  if (!result.rows[0]) throw new Error("Không tìm thấy phần tiền.");
-  return mapBasicShare(result.rows[0]);
+  return withTransaction(async () => {
+    const shares = await lockShares("id = $1::bigint", id);
+    if (!shares[0]) throw new Error("Không tìm thấy phần tiền.");
+    if (!paid) await refundCredit(shares);
+    const result = await query(
+      `
+      UPDATE basic_shares
+      SET paid = $2,
+          paid_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
+          credit_used = CASE WHEN $2 THEN credit_used ELSE 0 END
+      WHERE id = $1::bigint
+      RETURNING *
+      `,
+      [id, paid],
+    );
+    return mapBasicShare(result.rows[0]);
+  });
 }
 
 async function settleBasicPerson(input) {
@@ -3397,74 +3669,90 @@ async function settleBasicPerson(input) {
 
 // Đánh dấu toàn bộ phần chưa trả và nợ ghi thêm của 1 người là đã trả. Nếu người đó có
 // tiền nạp trước thì trừ phần đã dùng để không bị tính 2 lần.
-async function settleBasicPersonTx({ memberId, memberName }) {
+// claim = { amount, shareIds }: chỉ tất toán đúng các khoản có lúc người đó báo chuyển khoản.
+async function settleBasicPersonTx({ memberId, memberName, claim = null }) {
   const id = String(memberId || "").trim();
   const name = String(memberName || "").trim();
   if (!id && !name) throw new Error("Thiếu người cần cập nhật.");
 
-  // Khóa theo thành viên để bấm trùng không trả nợ ghi thêm hai lần.
-  if (id) await query(`SELECT 1 FROM members WHERE member_id = $1 FOR UPDATE`, [id]);
-  const balance = id ? await getMemberCreditBalanceById(id) : 0;
+  if (!id) {
+    const updated = await query(
+      `UPDATE basic_shares SET paid = TRUE, paid_at = NOW() WHERE member_id = '' AND member_name_ci = $1 AND paid = FALSE`,
+      [safeLower(name)],
+    );
+    if (!updated.rowCount) throw new Error("Người này không còn phần nào chưa trả.");
+    return getBasicLedger();
+  }
 
-  const updated = await query(
-    id
-      ? `
-        UPDATE basic_shares
-        SET paid = TRUE, paid_at = NOW()
-        WHERE member_id = $1 AND paid = FALSE
-        RETURNING share_amount
-      `
-      : `
-        UPDATE basic_shares
-        SET paid = TRUE, paid_at = NOW()
-        WHERE member_id = '' AND member_name_ci = $1 AND paid = FALSE
-        RETURNING share_amount
-      `,
-    [id || safeLower(name)],
+  // Khóa theo thành viên để bấm trùng không trả nợ ghi thêm hai lần.
+  const member = await query(`SELECT name FROM members WHERE member_id = $1 FOR UPDATE`, [id]);
+  const balance = await getMemberCreditBalanceById(id);
+  const { rows: shares } = await query(
+    `
+    SELECT id, share_amount FROM basic_shares
+    WHERE paid = FALSE AND CASE WHEN $2::bigint[] IS NULL THEN member_id = $1 ELSE id = ANY($2::bigint[]) END
+    ORDER BY id FOR UPDATE
+    `,
+    [id, claim ? claim.shareIds : null],
   );
-  if (!updated.rows.length && balance >= 0) {
+  if (claim && shares.length !== claim.shareIds.length) {
+    throw new Error(
+      "Có khoản trong yêu cầu này đã được đánh dấu trả hoặc đã xóa. Hãy từ chối yêu cầu và xử lý trong Sổ nợ.",
+    );
+  }
+  if (!claim && !shares.length && balance >= 0) {
     throw new Error("Người này không còn phần nào chưa trả.");
   }
 
-  if (id) {
-    const unpaid = updated.rows.reduce(
-      (sum, row) => sum + Math.round(toNumber(row.share_amount)),
-      0,
+  const unpaid = shares.reduce((sum, row) => sum + row.share_amount, 0);
+  // Phần tiền nhận được không dùng cho tiền sân: dương = trả nợ ghi thêm, âm = lấy từ tiền thừa.
+  const change = (claim ? claim.amount : Math.max(0, unpaid - balance)) - unpaid;
+  let creditId = "";
+  if (change) {
+    const [note, kind] =
+      change < 0
+        ? ["Trừ vào tiền sân", ""]
+        : balance < 0
+          ? ["Trả nợ ghi thêm", "debt_paid"]
+          : ["Tiền thừa từ chuyển khoản", ""];
+    creditId = await insertCredit(id, member.rows[0]?.name || name, change, note, kind);
+  }
+  let credit = Math.max(0, -change);
+  const used = shares.map((row) => {
+    const part = Math.min(credit, row.share_amount);
+    credit -= part;
+    return part;
+  });
+  await query(
+    `
+    UPDATE basic_shares b
+    SET paid = TRUE, paid_at = NOW(), credit_used = x.used, credit_id = $3, member_id = $4
+    FROM unnest($1::bigint[], $2::int[]) AS x(id, used)
+    WHERE b.id = x.id
+    `,
+    [shares.map((row) => row.id), used, creditId, id],
+  );
+  // Admin tất toán thẳng trong Sổ nợ thì yêu cầu đang chờ cũng xong, nếu mọi khoản trong đó đã trả.
+  if (!claim) {
+    await query(
+      `
+      UPDATE payment_claims c SET status = 'confirmed', resolved_at = NOW()
+      WHERE member_id = $1 AND status = 'pending'
+        AND NOT EXISTS (SELECT 1 FROM basic_shares b WHERE b.id = ANY(c.share_ids) AND b.paid = FALSE)
+      `,
+      [id],
     );
-    // Số dư âm = nợ ghi thêm: trả hết. Số dư dương = tiền thừa: trừ phần đã dùng.
-    const change = balance < 0 ? -balance : -Math.min(balance, unpaid);
-    if (change) {
-      const member = await query(
-        `SELECT name FROM members WHERE member_id = $1`,
-        [id],
-      );
-      await query(
-        `
-        INSERT INTO member_credits(credit_id, member_id, member_name, amount, note, created_at, kind)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
-        `,
-        [
-          crypto.randomUUID(),
-          id,
-          member.rows[0]?.name || name,
-          change,
-          change > 0 ? "Trả nợ ghi thêm" : "Trừ vào tiền sân",
-          nowIso(),
-          change > 0 ? "debt_paid" : "",
-        ],
-      );
-    }
   }
   return getBasicLedger();
 }
 
-function vietnamToday() {
+function vietnamToday(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Ho_Chi_Minh",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(new Date());
+  }).format(now);
 }
 
 async function getPlaysForDate(date) {
@@ -3507,6 +3795,15 @@ async function upsertPushToken(memberId, token) {
       SET member_id = EXCLUDED.member_id, updated_at = NOW()
     `,
     [value, id],
+  );
+}
+
+async function setAdminPushToken(token) {
+  const value = String(token || "").trim();
+  if (!value || value.length > 4096) throw new Error("Token thông báo không hợp lệ.");
+  await query(
+    `INSERT INTO push_tokens(token, member_id, admin) VALUES ($1, '', TRUE) ON CONFLICT (token) DO UPDATE SET admin = TRUE, updated_at = NOW()`,
+    [value],
   );
 }
 
@@ -3553,8 +3850,7 @@ async function getPushTokensForMemberKey(memberKey) {
     `
     SELECT pt.token
     FROM push_tokens pt
-    LEFT JOIN members m ON m.member_id = pt.member_id
-    WHERE pt.member_id = $1 OR lower(m.name) = lower($1)
+    WHERE pt.member_id = $1 OR (pt.admin AND $1 = '@admin')
     `,
     [key],
   );
@@ -3718,34 +4014,50 @@ async function getMemberCreditBalanceByName(memberName) {
 }
 
 async function deleteMemberCredit(creditId) {
-  const result = await query(
-    `DELETE FROM member_credits WHERE credit_id = $1 RETURNING credit_id`,
-    [String(creditId || "").trim()],
-  );
-  if (!result.rows[0]) throw new Error("Không tìm thấy bản ghi, có thể đã được xóa.");
+  const id = String(creditId || "").trim();
+  if (!id) throw new Error("Không tìm thấy bản ghi, có thể đã được xóa.");
+  await withTransaction(async () => {
+    // Khóa thành viên trước, cùng thứ tự với bỏ đánh dấu và tất toán.
+    await query(
+      `SELECT 1 FROM members WHERE member_id = (SELECT member_id FROM member_credits WHERE credit_id = $1) FOR UPDATE`,
+      [id],
+    );
+    const result = await query(
+      `DELETE FROM member_credits WHERE credit_id = $1 RETURNING credit_id`,
+      [id],
+    );
+    if (!result.rows[0]) throw new Error("Không tìm thấy bản ghi, có thể đã được xóa.");
+    // Xóa dòng trừ tiền là đã trả lại tiền thừa, bỏ đánh dấu sau đó không hoàn thêm lần nữa.
+    await query(`UPDATE basic_shares SET credit_used = 0 WHERE credit_id = $1`, [id]);
+  });
 }
 
 const CREDIT_KIND_SQL = `CASE WHEN c.kind <> '' THEN c.kind WHEN c.amount > 0 THEN 'credit' ELSE 'use' END`;
 
 // Gồm phần tiền sân đã trả và mọi lần ghi/trừ tiền thừa, ghi/trả nợ; mới nhất trước.
 // shortcut: trả toàn bộ lịch sử, thêm phân trang khi có vài nghìn dòng.
-async function getPaymentHistory() {
-  const result = await query(`
+async function getPaymentHistory(memberId = "") {
+  const result = await query(
+    `
     SELECT '' AS credit_id, s.member_id, COALESCE(m.name, s.member_name) AS member_name, 'paid' AS kind,
            s.share_amount AS amount,
-           'Tiền sân ' || b.court || ' ngày ' || concat_ws('/', substr(b.play_date, 9, 2), substr(b.play_date, 6, 2), substr(b.play_date, 1, 4)) AS content,
+           'Tiền sân ' || b.court || ' ngày ' || concat_ws('/', substr(b.play_date, 9, 2), substr(b.play_date, 6, 2), substr(b.play_date, 1, 4))
+             || CASE WHEN s.guest AND s.member_id <> '' THEN ' (khách ' || s.member_name || ')' ELSE '' END AS content,
            s.paid_at AS at
     FROM basic_shares s
     JOIN basic_sessions b ON b.basic_session_id = s.basic_session_id
     LEFT JOIN members m ON m.member_id = s.member_id
-    WHERE s.paid = TRUE
+    WHERE s.paid = TRUE AND ($1 = '' OR s.member_id = $1)
     UNION ALL
     SELECT c.credit_id, c.member_id, COALESCE(m.name, c.member_name), ${CREDIT_KIND_SQL},
            ABS(c.amount), c.note, c.created_at
     FROM member_credits c
     LEFT JOIN members m ON m.member_id = c.member_id
+    WHERE $1 = '' OR c.member_id = $1
     ORDER BY at DESC NULLS LAST
-  `);
+  `,
+    [memberId],
+  );
   return result.rows.map((row) => ({
     creditId: row.credit_id,
     memberId: row.member_id || "",
@@ -3832,11 +4144,14 @@ async function createNotice({ content, createdBy }) {
 async function deleteBasicSession(sessionId) {
   const id = String(sessionId || "").trim();
   if (!id) throw new Error("Thiếu mã buổi.");
-  const result = await query(
-    `DELETE FROM basic_sessions WHERE basic_session_id = $1 RETURNING basic_session_id`,
-    [id],
-  );
-  if (!result.rows[0]) throw new Error("Không tìm thấy buổi.");
+  await withTransaction(async () => {
+    await refundCredit(await lockShares("basic_session_id = $1", id));
+    const result = await query(
+      `DELETE FROM basic_sessions WHERE basic_session_id = $1 RETURNING basic_session_id`,
+      [id],
+    );
+    if (!result.rows[0]) throw new Error("Không tìm thấy buổi.");
+  });
   return { id };
 }
 
@@ -3860,7 +4175,11 @@ module.exports = {
   setVoteLocked,
   bookVoteSession,
   settleSession,
-  upsertMemberContact,
+  verifyMemberLogin,
+  updateSessionLimits,
+  removeGuestFromSession,
+  query,
+  vietnamToday,
   updateMemberLevel,
   createMember,
   updateMemberProfile,
@@ -3883,7 +4202,8 @@ module.exports = {
   getMemberHistory,
   getPairHistoryCount,
   recordMatchPairs,
-  replaceGeneratedMatchesForDate,
+  replaceGeneratedMatches,
+  setMatchResult,
   getGeneratedMatchesByDate,
   getMonthlyReport,
   getSnapshotForSheetSync,
@@ -3894,6 +4214,7 @@ module.exports = {
   settleBasicPerson,
   deleteBasicSession,
   upsertPushToken,
+  setAdminPushToken,
   deletePushTokens,
   getPushMutes,
   setPushEnabled,
@@ -3905,6 +4226,7 @@ module.exports = {
   deleteMemberCredit,
   getPaymentHistory,
   getMemberCreditSummary,
+  getMemberCreditBalanceById,
   getMemberCreditBalanceByName,
   listNotices,
   createNotice,

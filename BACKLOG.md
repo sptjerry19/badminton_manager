@@ -8,32 +8,19 @@ Ký hiệu: 🔴 cần backend mới · 🟡 cần mở rộng API hoặc DB · 
 
 ---
 
-## 1. Bảng xếp hạng thành viên (BXH theo điểm) 🔴
+## 1. Bảng xếp hạng thành viên (BXH theo điểm) 🟢
 
-**Hiện trạng:** tab BXH (cả user và admin) mới hiển thị màn "Đang phát triển" kèm card luật tính điểm. Thẻ "Hạng của bạn" ở Trang chủ đang hiện "Sắp ra mắt".
+**Đã làm:** BXH theo tháng, quý, năm, tất cả và thẻ hạng ở Trang chủ. Điểm tính lúc đọc từ kết quả trận (`src/rankings.js`), "cùng level" là tổng level hai đội bằng nhau. Trận có khách vẫn tính điểm cho thành viên, khách không lên BXH.
 
-**Cần làm:**
-- [ ] Bảng `match_results` (match_id, session_id/match_date, round, court, team_a[], team_b[], winner, score_a, score_b, created_by, created_at).
-- [ ] Bảng hoặc view `member_points` (member_id, match_id, delta, reason: cùng level / gặp đội mạnh hơn / gặp đội yếu hơn).
-- [ ] Luật điểm, so theo **tổng level 2 người** của mỗi đội:
-  - Thắng: mạnh hơn +20 · cùng level +10 · yếu hơn +5
-  - Thua: yếu hơn −20 · cùng level −10 · mạnh hơn −5
-  - Chốt lại: "cùng level" là bằng tuyệt đối hay chênh ±1? Khách giao lưu (GL) không có trên BXH, nhưng trận có GL vẫn tính điểm cho thành viên?
-- [ ] API: `GET /api/rankings?period=month|quarter|year|all`, `GET /api/rankings/:memberId` (hồ sơ điểm).
-- [ ] UI BXH: filter chip theo kỳ, podium top 3 (vàng/bạc/đồng), danh sách hạng có ▲▼ thay đổi hạng, dòng "BẠN" được highlight. CSS mẫu có trong demo: `.podium`, `.ranking-row`, `.move`.
-- [ ] Thẻ "Hạng của bạn #N · X điểm ▲k" ở Trang chủ.
+**Chưa làm:**
+- [ ] Podium top 3 và ▲▼ thay đổi hạng.
 
-## 2. Nhập kết quả trận (Admin, phần Xếp trận tự động) 🔴
+## 2. Nhập kết quả trận (Admin, phần Xếp trận tự động) 🟢
 
-**Hiện trạng:** card trận đã hiển thị Sân, Đội 1 VS Đội 2, tổng level và nhãn "Đội mạnh/yếu hơn", nhưng **chưa nhập được kết quả**.
+**Đã làm:** chọn đội thắng, nhập tỉ số (không bắt buộc), xóa kết quả. Xếp trận lại giữ các trận đã có kết quả.
 
-**Cần làm:**
-- [ ] Bấm chọn đội thắng hoặc nhập tỉ số (21–17) trên card trận.
-- [ ] Xem trước điểm: "Đội 1 +20 · Đội 2 −5".
-- [ ] Trạng thái trận Chưa đấu / Đã có kết quả, nút "Sửa kết quả" / hủy kết quả.
-- [ ] Toast "Đã lưu kết quả · BXH được cộng điểm".
-- [ ] `generated_matches` hiện chỉ lưu đội và level; cần thêm id ổn định cho từng trận để gắn kết quả.
-- [ ] Danh sách "Ngồi chờ" khi load lại theo ngày đang rỗng (API `/api/matches` không trả `waiting`). Cần lưu kèm khi generate.
+**Chưa làm:**
+- [ ] Xem trước điểm trước khi lưu.
 
 ## 3. Hồ sơ điểm cá nhân 🔴 (phụ thuộc mục 1–2)
 
@@ -45,13 +32,11 @@ Ký hiệu: 🔴 cần backend mới · 🟡 cần mở rộng API hoặc DB · 
 
 ## 4. Giao lưu trong mục Vote 🟡
 
-**Đã làm:** admin thêm giao lưu vào từng buổi vote (tên, level, trạng thái), có gợi ý khách cũ theo tên và tự điền level. Chip GL có tag riêng; bấm chip để đổi Tham gia/Không. Đếm "N thành viên + M giao lưu". Khi bấm "Tính tiền", khách giao lưu được đưa sẵn vào form Nhập tiền.
+**Đã làm:** admin thêm giao lưu vào từng buổi vote (tên, level, trạng thái), có gợi ý khách cũ theo tên và tự điền level. Chip GL có tag riêng; bấm chip để đổi Tham gia/Không. Đếm "N thành viên + M giao lưu". Khi bấm "Tính tiền", khách giao lưu được đưa sẵn vào form Nhập tiền. Thành viên đã vote "Tham gia" tự thêm và bỏ khách của mình, tiền của khách tính vào công nợ người dẫn.
 
 **Chưa làm:**
-- [ ] **Thành viên tự "Dẫn theo giao lưu"** từ card vote (demo: link "+ Dẫn theo giao lưu" sau khi bấm "Có tham gia"). Hiện API `POST /api/sessions/:id/guests` chỉ cho admin. Cần mở cho user và ghi lại người dẫn.
 - [ ] Lưu **giới tính** của GL (bảng `session_participants` chưa có cột).
-- [ ] Lưu **"đi cùng ai"** (người dẫn) và hiển thị "GL · Minh" trên chip, "đi cùng bạn" ở phía user.
-- [ ] **Xóa hẳn** GL khỏi buổi (hiện chỉ chuyển sang "Không").
+- [ ] Admin **xóa hẳn** GL khỏi buổi trên giao diện (API đã có, hiện chip chỉ chuyển sang "Không").
 - [ ] Gợi ý khách cũ đang lấy từ 30 buổi vote gần nhất ở client. Nên có API danh bạ khách riêng.
 
 ## 5. Sổ nợ / Nhập tiền 🟡
