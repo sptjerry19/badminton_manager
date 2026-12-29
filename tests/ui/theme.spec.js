@@ -143,6 +143,30 @@ for (const role of ["admin", "user"]) {
     expect(errors).toEqual([]);
   });
 }
+test("admin: payment history filters by Vietnam date and member", async ({ page }) => {
+  const errors = await app(page, { role: "admin" });
+  const entry = (memberName, at) => ({ creditId: "", memberId: `demo-${memberName}`, memberName, kind: "paid", amount: 50000, content: "", at });
+  // 18:00Z ngày 13 là 01:00 ngày 14 giờ Việt Nam.
+  const entries = [entry("An", "2026-11-15T03:00:00Z"), entry("Linh", "2026-11-14T16:59:00Z"), entry("An", "2026-11-13T18:00:00Z"), entry("Linh", "2026-11-13T10:00:00Z"), entry("Linh", "")];
+  await page.route("**/api/payment-history", route => route.fulfill({ json: { entries } }));
+  await page.locator('.admin-tabs [data-admin-tab="history"]').click();
+  const rows = page.locator("#historyBody .entry-side");
+  await expect(rows).toHaveCount(5);
+  await page.locator("#historyToInput").fill("2026-11-14");
+  await expect(rows).toHaveCount(3);
+  await page.locator("#historyFromInput").fill("2026-11-14");
+  await expect(rows).toHaveCount(2);
+  await page.locator("#historyMemberSelect").selectOption("demo-An");
+  await expect(rows).toHaveCount(1);
+  await page.locator("#historyFromInput").fill("2026-11-16");
+  await expect(rows).toHaveCount(0);
+  await expect(page.locator("#historyMessage")).toBeVisible();
+  await page.locator("#historyResetBtn").click();
+  await expect(rows).toHaveCount(5);
+  await expect(page.locator("#historyMessage")).toBeHidden();
+  await noOverflow(page);
+  expect(errors).toEqual([]);
+});
 async function closePreferences(page) {
   await page.locator("#accountModal [data-close-modal]").click();
 }
