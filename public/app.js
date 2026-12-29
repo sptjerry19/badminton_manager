@@ -1394,10 +1394,19 @@ function historyPersonKey(item) {
 
 function renderPaymentHistory() {
   const person = $("historyMemberSelect").value;
-  const entries = state.paymentHistory.filter((item) => !person || historyPersonKey(item) === person);
+  const from = $("historyFromInput").value;
+  const to = $("historyToInput").value;
+  const entries = state.paymentHistory.filter((item) => {
+    if (person && historyPersonKey(item) !== person) return false;
+    if (!from && !to) return true;
+    // en-CA cho dạng YYYY-MM-DD; khoản không rõ ngày thì ẩn khi lọc theo ngày.
+    const day = item.at && new Date(item.at).toLocaleDateString("en-CA", { timeZone: "Asia/Ho_Chi_Minh" });
+    return Boolean(day) && (!from || day >= from) && (!to || day <= to);
+  });
+  setMessage("historyMessage", from && to && from > to ? "Ngày bắt đầu phải trước hoặc bằng ngày kết thúc." : "", true);
   $("historyBody").innerHTML = entries.length
     ? entries.map((item) => paymentRow(item, `<b>${escapeHtmlText(item.memberName)}</b> `, deleteCreditButton(item))).join("")
-    : `<div class="empty">Chưa có khoản nào.</div>`;
+    : `<div class="empty">Không có khoản nào.</div>`;
 }
 
 function paymentRow(item, title = "", action = "") {
@@ -1419,7 +1428,6 @@ async function loadPaymentHistory() {
       .map(([key, name]) => `<option value="${escapeHtmlText(key)}">${escapeHtmlText(name)}</option>`)
       .join("");
   select.value = people.has(current) ? current : "";
-  setMessage("historyMessage", "");
   renderPaymentHistory();
 }
 
@@ -1600,7 +1608,11 @@ function bindNotices() {
 }
 
 function bindCredits() {
-  $("historyMemberSelect").addEventListener("change", renderPaymentHistory);
+  $("historyFilters").addEventListener("change", renderPaymentHistory);
+  $("historyResetBtn").addEventListener("click", () => {
+    ["historyFromInput", "historyToInput", "historyMemberSelect"].forEach((id) => { $(id).value = ""; });
+    renderPaymentHistory();
+  });
   $("historyBody").addEventListener("click", (event) => deleteCredit(event, "historyMessage", loadPaymentHistory));
   $("creditEntryBody").addEventListener("click", (event) => deleteCredit(event, "creditMessage", loadCreditBoard));
   $("creditAmountInput").addEventListener("input", (event) => {

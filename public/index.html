@@ -432,10 +432,12 @@
                 <p>Các khoản đã thanh toán, ghi tiền thừa, trừ tiền thừa và ghi nợ. Mới nhất ở trên.</p>
               </div>
             </div>
-            <label class="field">
-              <span>Thành viên</span>
-              <select id="historyMemberSelect"></select>
-            </label>
+            <div id="historyFilters" class="session-filters">
+              <label class="field"><span>Từ ngày</span><input id="historyFromInput" type="date" /></label>
+              <label class="field"><span>Đến ngày</span><input id="historyToInput" type="date" /></label>
+              <label class="field"><span>Thành viên</span><select id="historyMemberSelect"></select></label>
+              <button id="historyResetBtn" type="button" class="btn btn-ghost">Xóa bộ lọc</button>
+            </div>
             <p id="historyMessage" class="form-note" hidden></p>
             <section class="list-card form-submit">
               <div id="historyBody" class="simple-rows"></div>
